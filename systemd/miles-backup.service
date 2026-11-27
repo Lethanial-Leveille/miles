@@ -1,0 +1,13 @@
+[Unit]
+Description=M.I.L.E.S. nightly SQLite backup
+
+[Service]
+Type=oneshot
+User=theycallmelee
+WorkingDirectory=/home/theycallmelee/miles
+EnvironmentFile=/home/theycallmelee/miles/.env
+ExecStart=/usr/bin/python3 /home/theycallmelee/miles/scripts/nightly_backup.py --run
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min

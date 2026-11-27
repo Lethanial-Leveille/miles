@@ -571,3 +571,36 @@ the phone, never coordinates.
 
 - Why a failed turn must not kill the voice loop, and why the boundary is not in `brain.py`: [BRAIN.md](BRAIN.md#failure-boundaries)
 - What broke and how it was found: [INCIDENTS.md](INCIDENTS.md)
+
+## Restore from a nightly backup
+
+Nightly sets are under `data/backups/nightly/` on the Pi and
+`~/miles-backups/nightly/` on the Mac. Treat the whole set as confidential.
+From a trusted backend checkout, pick the newest complete set that passes
+`python3 scripts/nightly_backup.py --verify <set-dir>`. This command checks
+hashes and restores a scratch database using SQLite alone. It loads no
+application configuration and does not contact notification providers.
+A database only salvage set is incomplete and needs a separate recovery decision.
+
+Before an owner approved Pi restore, record the selected UTC backup time and
+the rollback steps. Writes since that time will be lost. Stop the server and
+voice services and pause the backup timer before replacing files. Preserve the
+current database and roles privately first. Take a consistent rollback snapshot
+with the SQLite backup API, and preserve the stopped database and any WAL
+sidecars together until the rollback copy has been verified.
+
+Copy the verified snapshot and roles to temporary files beside the Pi targets,
+set both to mode `0600`, and flush them before renaming. With both services
+stopped, move any old database WAL and shared memory files aside with the old
+database. Promote the two restored files to `data/miles.db` and
+`data/calendar_roles.json`. Check the restored schema and integrity locally
+before starting either service. On a rebuilt Pi, transfer the verified Mac set
+through the approved private route and follow the same steps once the intended
+backend revision and private configuration have been restored separately.
+
+After an authorized restart, immediately push the Mac Evallo session set as
+required by the [permanent Evallo rule](ROADMAP.md#evallo-rules-permanent).
+Check `/status`, one authenticated request and the calendar roles before
+resuming the timer. If verification or health checks fail, stop the services,
+move aside the attempted restore and its sidecars, put the preserved database
+and roles back, and repeat the integrity and startup checks. Restore is manual.

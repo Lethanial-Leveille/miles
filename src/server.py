@@ -981,7 +981,7 @@ class Heartbeat(BaseModel):
 
 
 class JobReport(BaseModel):
-    job: Literal["draft", "summaries", "evallo_sessions"]
+    job: Literal["draft", "summaries", "evallo_sessions", "backup_pull"]
     day: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     ok: bool
     detail: str = Field(default="", max_length=2000)

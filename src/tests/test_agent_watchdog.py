@@ -299,3 +299,45 @@ def test_no_recovery_command_tells_him_to_copy_a_login_anywhere():
     for service, (_, command) in W.SERVICES.items():
         for word in ("scp", "rsync", "sftp", "evallo_state.json", "token", "cookie"):
             assert word not in command.lower(), (service, word)
+
+
+def test_backup_failure_is_sanitized_deduplicated_and_resolved(db, pushes):
+    W.job_report("backup", DAY, False, "/private/example/test-only", now=t(4))
+    W.job_report("backup", DAY, False, "low disk space", now=t(5))
+    assert len(pushes) == 1
+    assert "backup operation failed" in pushes[0][1]
+    assert "/private/" not in pushes[0][1]
+    assert pushes[0][2]["category"] is None
+    W.job_report("backup", DAY, True, "20261124-030000 verified", now=t(6))
+    assert W.open_alerts() == []
+
+
+def test_backup_staleness_and_recovery(db, pushes, monkeypatch):
+    from datetime import timezone
+
+    sets = []
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _: sets[0] if sets else None)
+    start = t(4)
+    W.job_report("backup", DAY, True, "verified", now=start)
+    W.job_report("backup_pull", DAY, True, "verified", now=start)
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=start + timedelta(hours=8))
+    W.check(now=start + timedelta(hours=36))
+    later = start + timedelta(hours=72)
+    W.check(now=later)
+    W.check(now=later + timedelta(minutes=5))
+    assert sum("36 hours" in body for _, body, _ in pushes) == 1
+    assert sum("Mac pull is stale (72 hours)" in body for _, body, _ in pushes) == 1
+    sets.append((later.astimezone(timezone.utc), None))
+    W.job_report("backup_pull", later.date().isoformat(), True, "verified", now=later)
+    W.check(now=later + timedelta(minutes=10))
+    assert not {"backup_stale", "backup_pull_stale"} & {a["job"] for a in W.open_alerts()}
+
+
+def test_only_mac_backup_job_is_accepted_with_agent_authorization(client, pushes):
+    agent = auth.create_token("test-agent", scope=auth.AGENT_SCOPE)
+    payload = {"job": "backup_pull", "day": DAY, "ok": False, "detail": "transfer failed"}
+    assert client.post("/agent/jobs/report", json=payload).status_code in (401, 403)
+    assert client.post("/agent/jobs/report", headers=_h(agent), json=payload).status_code == 200
+    assert client.post("/agent/jobs/report", headers=_h(agent),
+                       json={**payload, "job": "backup"}).status_code == 422
+    assert len(pushes) == 1
