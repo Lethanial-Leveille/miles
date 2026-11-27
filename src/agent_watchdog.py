@@ -52,14 +52,14 @@ STALE_BACKUPS = {
     "backup_pull_stale": ("The last successful Mac pull", 72),
 }
 BACKUP_DETAILS = {
-    "verified", "already verified", "verified; retention deferred",
+    "verified", "already verified", "verified; retention failed",
     "missing calendar roles", "low disk space", "required input missing",
     "file access denied", "backup operation failed", "backup interrupted",
     "unsafe permissions or file type", "invalid database input", "invalid deployed revision",
     "invalid calendar roles", "database busy", "snapshot could not be made standalone",
     "SQLite integrity check failed", "SQLite quick check failed", "scratch restore mismatch",
     "source schema mismatch", "transfer failed", "no verified set", "verification failed",
-    "pull interrupted", "pull configuration invalid",
+    "pull interrupted", "pull configuration invalid", "backup identity conflict",
 }
 GRACE = timedelta(minutes=30)
 HEARTBEAT_BY = time(19, 15)       # and since HEARTBEAT_SINCE
@@ -167,8 +167,8 @@ def job_report(job, day, ok, detail="", now=None):
             (job, day, _iso(now), int(bool(ok)), (detail or "")[:2000]))
         if ok:
             conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
-                         "WHERE job = ? AND day = ? AND resolved_at IS NULL",
-                         (_iso(now), job, day))
+                         "WHERE job = ? AND (day = ? OR ?) AND resolved_at IS NULL",
+                         (_iso(now), job, day, job in BACKUP_JOBS))
         elif job in FAILURE_ONLY_JOBS and not conn.execute(
                 "SELECT 1 FROM watchdog_alerts WHERE job = ? AND day = ?", (job, day)).fetchone():
             # A failure of a report only job is alerted at once, the first time each day.
@@ -208,17 +208,28 @@ def _why_late(conn, job, day, now):
     return None
 
 
+def _backup_monitor_alert(conn, now, job, reason):
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO watchdog_alerts (job, day, reason, created_at) VALUES (?, ?, ?, ?)",
+        (job, now.date().isoformat(), reason, _iso(now)))
+    conn.commit()
+    return [_alert_push(conn, cur.lastrowid)] if cur.rowcount else []
+
+
 def _check_backup_age(conn, now):
-    # A backup report activates monitoring. Deploying code alone does not enable a timer.
-    cadence = conn.execute(
-        "SELECT MIN(reported_at) FROM agent_jobs WHERE job = 'backup'"
-    ).fetchone()[0]
-    if cadence is None:
-        return []
-    activated = datetime.fromisoformat(cadence)
-    root = Path(database.DB_PATH).parent / "backups" / "nightly"
+    data = Path(database.DB_PATH).parent
     try:
-        latest_set = nightly_backup.newest_verified(root)
+        root = nightly_backup.pi_root(data)
+        activated = nightly_backup.monitoring_since(root, now=now)
+    except FileNotFoundError:
+        return []
+    except nightly_backup.LOCAL_ERRORS:
+        # A broken activation marker is itself a monitor failure, not a silent disable.
+        return _backup_monitor_alert(conn, now, "backup_monitor", "Backup monitoring configuration is invalid.")
+    conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
+                 "WHERE job = 'backup_monitor' AND resolved_at IS NULL", (_iso(now),))
+    try:
+        latest_set = nightly_backup.newest_verified(root, now=now)
     except nightly_backup.LOCAL_ERRORS:
         latest_set = None
     pulled = conn.execute(
@@ -227,18 +238,13 @@ def _check_backup_age(conn, now):
     latest = (latest_set[0] if latest_set else None, datetime.fromisoformat(pulled) if pulled else None)
     pushed = []
     for (job, (label, limit)), observed in zip(STALE_BACKUPS.items(), latest):
-        age = now - (observed or activated)
+        age = now - max(activated, observed) if observed is not None else now - activated
         if observed is not None and age < timedelta(hours=limit):
             conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
                          "WHERE job = ? AND resolved_at IS NULL", (_iso(now), job))
         if age >= timedelta(hours=limit):
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO watchdog_alerts (job, day, reason, created_at) "
-                "VALUES (?, ?, ?, ?)", (job, now.date().isoformat(),
-                    f"{label} is stale ({int(age.total_seconds() // 3600)} hours).", _iso(now)))
-            conn.commit()
-            if cur.rowcount:
-                pushed.append(_alert_push(conn, cur.lastrowid))
+            pushed.extend(_backup_monitor_alert(
+                conn, now, job, f"{label} is stale ({int(age.total_seconds() // 3600)} hours)."))
     conn.commit()
     return pushed
 
@@ -282,8 +288,8 @@ def check(now=None):
 def _alert_push(conn, alert_id):
     a = conn.execute("SELECT * FROM watchdog_alerts WHERE id = ?", (alert_id,)).fetchone()
     day = datetime.strptime(a["day"], "%Y-%m-%d").strftime("%a %b %-d")
-    backup_alert = a["job"] in BACKUP_JOBS or a["job"] in STALE_BACKUPS
-    if a["job"] in STALE_BACKUPS:
+    backup_alert = a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor")
+    if a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor":
         body = a["reason"]
     elif a["job"] in FAILURE_ONLY_JOBS:
         body = f"{FAILURE_ONLY_JOBS[a['job']]} failed on {day}. {a['reason']}"
@@ -320,7 +326,7 @@ def decide(alert_id, decision, now=None):
         a = conn.execute("SELECT * FROM watchdog_alerts WHERE id = ?", (alert_id,)).fetchone()
         if a is None:
             raise AlertError(404, "No such alert.")
-        if decision == "retry" and (a["job"] in BACKUP_JOBS or a["job"] in STALE_BACKUPS):
+        if decision == "retry" and (a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor")):
             raise AlertError(422, "Run backup retries manually.")
         if a["resolved_at"]:
             return {"status": "already_done", "message": "That job has since run on its own."}

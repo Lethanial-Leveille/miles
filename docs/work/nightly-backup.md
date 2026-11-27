@@ -89,3 +89,64 @@ Scratch restore at Pi `src/nightly_backup.py:96` copies into a private temporary
 The targeted rerun did not include the application watchdog suite. Its earlier recorded result is above. The route test at Pi `src/tests/test_agent_watchdog.py:336` covers authenticated Mac reporting and rejects a Pi job name on that route. Additional gaps include real SQLite lock contention, same size byte corruption, a simultaneous second Mac process, hard process death, a stale WAL during operator rollback and an interrupted two file restore. The recorded scratch rehearsal is narrower than that operator sequence.
 
 **Unverified rollout conditions.** The Pi unit files specify the required 03:30 local persistent timer, up to five minutes of delay, a oneshot, private umask, priority settings and fifteen minute timeout. The Mac plist specifies 04:40 local and RunAtLoad. Actual wake catch up, the service interpreter and reporting dependencies, stable checkout paths and pins, host key and SSH access over Tailscale, transfer duration against the Mac timeouts, and authenticated report and push delivery remain operational checks. FileVault, a private destination outside cloud sync and the privileged systemd installer still require owner confirmation. Neither implementation was edited. Review activity used local source and synthetic files only.
+
+## Corrections checkpoint
+
+The independent review was preserved by itself in `fdeaeef` before either
+implementation changed. The backend corrections follow that commit on
+`feature/nightly-backup`. The paired Mac correction HEAD is `3109e0d`
+on `feature/backup-pull`, following the reviewed `32d2795`. Pin the paired
+backend verifier with SHA-256
+`e412157a8cd4613e57fc337e299b3c468ddd69cb9c4224112586626c731788dd`.
+The Pi and Mac now use a paired manifest identity protocol. The earlier
+schema and name only transport are historical.
+
+All four high findings were corrected. Full scratch verification governs
+retention on both hosts and Pi freshness and selection. Monitoring starts
+from an explicit marker outside SQLite before rollout jobs are enabled.
+Manifest UTC time must match the producer's local name and offset, and
+future timestamps and forward clock discontinuities are checked before
+pruning. The restore runbook requires a persistent writer hold, stopping
+active services, and a durable two pair checkpoint. Either complete pair
+can be replayed following interruption, including committed WAL contents
+in the rollback image.
+
+All six medium findings were corrected. The Mac compares the selected
+manifest digest against both existing and incoming copies. Manifest
+validation rejects extra and duplicate fields. The Pi rejects linked
+backup ancestors and accesses the revision and roles through the same
+validated descriptors. Scratch and expired directories use leases to
+protect active work and reclaim abandoned work. Retention failure is
+reported separately from successful publication and remains pending
+across idempotent repeats. A good backup closes outstanding failure alerts
+across days while retaining deduplication records. The space guard reads
+logical page size and count from the pinned WAL view. No review findings
+were deferred.
+
+Synthetic reproduction against the reviewed backend confirmed invalid sets
+could authorize pruning, future timestamps were accepted, zero reports
+kept freshness silent after one hundred days, and the old restore sequence
+permitted a writer between file promotions. The new tests failed before
+the corrections. The Mac retention regression also failed against the
+reviewed pairing.
+
+### Corrections verification
+
+- Backend Python 3.13 with a throwaway home. `python -m pytest -q
+  scripts/tests/test_nightly_backup.py src/tests/test_agent_watchdog.py
+  src/tests/test_mic_watchdog.py` passed all 66 tests. Coverage includes the
+  full agent watchdog suite, WAL growth, process death during scratch and
+  trash work, and recovery from interruption between file replacements.
+- Mac Python 3.14 with `MILES_TEST_BACKUP_VERIFIER` set to the paired
+  backend source. `python3 -m pytest -q scripts/tests/test_backup_pull.py`
+  passed all 13 tests. Plist lint, loader shell syntax and Git whitespace
+  checks passed.
+- No real service controls, provider calls or transfers were used. Actual
+  persistence of the restore hold across reboot and verification cost on
+  Pi storage remain rollout checks. FileVault and the privileged installer
+  remain owner prerequisites.
+
+Independent verification of these corrections remains pending. Supply the
+fresh reviewer the backend range from `fdeaeef`, the Mac range
+`32d2795..3109e0d`, the preserved review, and the approved contract. Keep
+phase acceptance and production rollout on hold.

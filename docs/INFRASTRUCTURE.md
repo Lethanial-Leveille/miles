@@ -582,25 +582,78 @@ hashes and restores a scratch database using SQLite alone. It loads no
 application configuration and does not contact notification providers.
 A database only salvage set is incomplete and needs a separate recovery decision.
 
-Before an owner approved Pi restore, record the selected UTC backup time and
-the rollback steps. Writes since that time will be lost. Stop the server and
-voice services and pause the backup timer before replacing files. Preserve the
-current database and roles privately first. Take a consistent rollback snapshot
-with the SQLite backup API, and preserve the stopped database and any WAL
-sidecars together until the rollback copy has been verified.
+### Enable monitoring and handle clock failures
 
-Copy the verified snapshot and roles to temporary files beside the Pi targets,
-set both to mode `0600`, and flush them before renaming. With both services
-stopped, move any old database WAL and shared memory files aside with the old
-database. Promote the two restored files to `data/miles.db` and
-`data/calendar_roles.json`. Check the restored schema and integrity locally
-before starting either service. On a rebuilt Pi, transfer the verified Mac set
-through the approved private route and follow the same steps once the intended
-backend revision and private configuration have been restored separately.
+During a separately approved rollout, run
+`python3 scripts/nightly_backup.py --enable-monitoring` as the backup
+service account before enabling the backup timer or the Mac pull. It writes
+a private, durable start marker outside SQLite. A missing first backup or
+first Mac pull is then detected even without a job report. Repeating the
+command preserves the first start time.
 
-After an authorized restart, immediately push the Mac Evallo session set as
-required by the [permanent Evallo rule](ROADMAP.md#evallo-rules-permanent).
-Check `/status`, one authenticated request and the calendar roles before
-resuming the timer. If verification or health checks fail, stop the services,
-move aside the attempted restore and its sidecars, put the preserved database
-and roles back, and repeat the integrity and startup checks. Restore is manual.
+A clock discontinuity can allow a complete set to be published while blocking
+retention and raising a failure report. Confirm the Pi time independently
+before resuming pruning. After a verified clock correction or extended outage,
+pause the backup timer and stop the active service. Preserve the old
+`data/backups/nightly/.retention-clock` privately and atomically replace it
+with the confirmed current UTC ISO timestamp in a mode `0600` file owned by
+the backup service account. Leave ambiguous sets in place for review.
+
+### Prepare, replace and recover the pair
+
+1. Obtain owner approval. Record the selected set's UTC backup time and the
+   services and timers to resume. Writes since that time will be lost.
+   Before any replacement, establish a writer hold that persists across
+   reboot. Persistently mask the writer units, including their activation
+   timers, where supported. For locally installed units that cannot be
+   masked, use a temporary persistent systemd drop in for each writer
+   service with `ConditionPathExists=!/etc/miles-restore-hold` in `[Unit]`,
+   create that hold file, and reload unit definitions. Record exactly
+   what was changed. Disable any other automatic writer outside systemd.
+   Then stop the
+   backup, watchdog, deployment, sessions, health, Hevy and Evallo timers and
+   their corresponding active service units, where present. Stop the server
+   and voice services so incoming requests and audio cannot write. A stopped
+   timer does not stop an active oneshot. Check the unit states and pending
+   systemd jobs, and confirm that there are no manual database writers,
+   migrations or other scheduled jobs still running or able to start. Keep
+   writers stopped until a complete pair is verified.
+2. As the database owner, use a trusted backend checkout and a new checkpoint
+   directory under an existing private, durable parent outside Git and cloud
+   sync. With `DATA` the target data directory, `SET` the verified set and
+   `CHECKPOINT` the new private path, run:
+
+   ```sh
+   python3 scripts/nightly_restore.py --writers-stopped "$DATA" "$CHECKPOINT" --prepare "$SET"
+   ```
+
+   Wait for the verified checkpoint before changing either live file. It
+   contains both the selected database and roles and the complete rollback
+   database and roles. The SQLite backup API includes committed WAL changes
+   in the rollback image. The checkpoint records hashes and sizes and syncs
+   both pairs before publishing. For a rebuilt Pi, transfer the verified Mac
+   set through the approved private route first. An empty target records an
+   empty rollback state. A partially populated starting pair requires
+   separate recovery before proceeding.
+3. With the same writers still stopped, run:
+
+   ```sh
+   python3 scripts/nightly_restore.py --writers-stopped "$DATA" "$CHECKPOINT" --apply selected
+   ```
+
+   The helper checks the checkpoint, removes stale SQLite sidecars once a
+   rollback image is safe, and replaces the database and roles using
+   separate durable renames. If interrupted between them, leave every writer
+   stopped, keep the checkpoint and rerun the same command to finish the
+   selected pair. To restore the original pair instead, repeat the command
+   with `--apply rollback`. Both paths replay the complete pair from its
+   checkpoint and verify the final hashes and permissions. Never start
+   services with a mixed or unverified pair. After a crash, verify that no
+   scheduled writer has restarted before replaying either path.
+4. After a verified pair, lift only the restore holds and resume on owner
+   approval. On restart, immediately push the Mac
+   Evallo session set under the
+   [permanent Evallo rule](ROADMAP.md#evallo-rules-permanent). Check `/status`,
+   one authenticated request and calendar roles before resuming other jobs.
+   If health checks fail, repeat the full quiescence procedure before applying
+   the rollback pair. Keep the checkpoint private until recovery is accepted.

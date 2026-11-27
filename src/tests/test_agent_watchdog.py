@@ -313,11 +313,13 @@ def test_backup_failure_is_sanitized_deduplicated_and_resolved(db, pushes):
 
 
 def test_backup_staleness_and_recovery(db, pushes, monkeypatch):
+    from pathlib import Path
     from datetime import timezone
 
     sets = []
-    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _: sets[0] if sets else None)
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _, **kw: sets[0] if sets else None)
     start = t(4)
+    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent / "backups" / "nightly", now=start)
     W.job_report("backup", DAY, True, "verified", now=start)
     W.job_report("backup_pull", DAY, True, "verified", now=start)
     W.job_report("backup_pull", DAY, False, "transfer failed", now=start + timedelta(hours=8))
@@ -340,4 +342,33 @@ def test_only_mac_backup_job_is_accepted_with_agent_authorization(client, pushes
     assert client.post("/agent/jobs/report", headers=_h(agent), json=payload).status_code == 200
     assert client.post("/agent/jobs/report", headers=_h(agent),
                        json={**payload, "job": "backup"}).status_code == 422
+    assert len(pushes) == 1
+
+
+def test_enabled_backup_detects_missing_first_reports_and_recovers(db, pushes, monkeypatch):
+    from pathlib import Path
+
+    root = Path(db.DB_PATH).parent / "backups" / "nightly"
+    started = t(4)
+    W.nightly_backup.enable_monitoring(root, now=started)
+    W.check(now=started + timedelta(hours=35))
+    assert not any("backup" in a["job"] for a in W.open_alerts())
+    W.check(now=started + timedelta(hours=36))
+    later = started + timedelta(hours=72)
+    W.check(now=later)
+    W.check(now=later + timedelta(minutes=5))
+    assert sum("verified Pi backup is stale (36 hours)" in body for _, body, _ in pushes) == 1
+    assert sum("Mac pull is stale (72 hours)" in body for _, body, _ in pushes) == 1
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _, **kw: (later, None))
+    W.job_report("backup_pull", later.date().isoformat(), True, "verified", now=later)
+    W.check(now=later + timedelta(minutes=10))
+    assert not any("backup" in a["job"] for a in W.open_alerts())
+
+
+def test_backup_clears_prior_days_without_redelivering_daily_push(db, pushes):
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(4))
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(5))
+    W.job_report("backup_pull", "2026-11-25", True, "verified", now=t(4, day=25))
+    assert not W.open_alerts()
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(5))
     assert len(pushes) == 1

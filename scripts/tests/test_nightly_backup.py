@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -34,9 +35,9 @@ def layout(tmp_path):
     return data, root
 
 
-def make(layout, now=NOW):
+def make(layout, now=NOW, *, retention_ok=True):
     ok, detail = backup.create_set(*layout, now=now)
-    assert ok, detail
+    assert ok is retention_ok, detail
     return layout[1] / now.strftime("%Y%m%d-%H%M%S")
 
 
@@ -99,7 +100,7 @@ finally:
                              str(REPO / "scripts/nightly_backup.py"), "--verify", str(path)],
                             check=True, capture_output=True, text=True)
     assert json.loads(result.stdout)["restore_test"]["ok"]
-    assert not list(path.parent.glob(".restore-*"))
+    assert not list(path.parent.glob(".scratch-*"))
 
 
 def test_interruption_before_publish_preserves_prior_backups(layout, monkeypatch):
@@ -138,7 +139,8 @@ def test_corruption_before_restore_never_publishes(layout, monkeypatch):
     restore = backup.scratch_restore
 
     def corrupt(snapshot, work):
-        snapshot.write_bytes(b"synthetic corruption")
+        if snapshot.parent.name.startswith(".tmp-"):
+            snapshot.write_bytes(b"synthetic corruption")
         return restore(snapshot, work)
 
     monkeypatch.setattr(backup, "scratch_restore", corrupt)
@@ -167,7 +169,7 @@ def test_scratch_row_count_mismatch_discards_scratch_and_stage(layout, monkeypat
 
     def tamper(source, destination):
         copy(source, destination)
-        if destination.parent.name.startswith(".restore-"):
+        if destination.parent.name.startswith(".scratch-"):
             with closing(sqlite3.connect(destination)) as conn:
                 conn.execute("DELETE FROM memories")
                 conn.commit()
@@ -175,7 +177,7 @@ def test_scratch_row_count_mismatch_discards_scratch_and_stage(layout, monkeypat
     monkeypatch.setattr(backup, "_copy_db", tamper)
     with pytest.raises(backup.BackupError, match="scratch restore mismatch"):
         make(layout)
-    assert [p.name for p in layout[1].iterdir()] == [".lock"]
+    assert {p.name for p in layout[1].iterdir()} == {".lock", ".work-lock"}
 
 
 def test_pi_retention_cutoff_floor_and_incomplete_set(layout):
@@ -191,7 +193,8 @@ def test_pi_retention_cutoff_floor_and_incomplete_set(layout):
     roles.chmod(0o600)
     manual = root / "miles-before-example.db"
     manual.touch()
-    cutoff = make(layout, NOW - timedelta(days=14))
+    cutoff = make(layout, NOW - timedelta(days=14), retention_ok=False)
+    (root / backup.RETENTION_CLOCK).write_text((NOW - timedelta(days=1)).isoformat())
     newest = make(layout)
     assert [p for _, p in backup.verified_sets(root)] == [newest, cutoff, old[-1]]
     assert manual.exists() and salvage.exists()
@@ -229,3 +232,210 @@ def test_pi_schedule_and_report_only_entry_point():
     assert {"Type=oneshot", "UMask=0077", "Nice=10", "IOSchedulingClass=idle",
             "TimeoutStartSec=15min"} <= set(service)
     assert any(line.endswith("/scripts/nightly_backup.py --run") for line in service)
+
+
+def test_unusable_manifests_do_not_authorize_pruning_or_newest(layout):
+    old = make(layout, NOW - timedelta(days=20))
+    for age in (2, 1):
+        invalid = make(layout, NOW - timedelta(days=age), retention_ok=False)
+        file = invalid / backup.MANIFEST
+        manifest = json.loads(file.read_bytes())
+        manifest["schema_version"] += 1
+        file.write_text(json.dumps(manifest))
+    assert backup.newest_verified(old.parent, now=NOW)[1] == old
+    (old.parent / backup.RETENTION_CLOCK).write_text((NOW - timedelta(days=1)).isoformat())
+    new = make(layout)
+    assert {p for _, p in backup.verified_sets(old.parent, now=NOW)} == {old, new}
+
+
+@pytest.mark.parametrize("hours", [24 * 365, -24 * 365])
+def test_changed_manifest_time_is_rejected_before_inventory(layout, hours):
+    path = make(layout)
+    manifest_path = path / backup.MANIFEST
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["created_at"] = (NOW + timedelta(hours=hours)).isoformat()
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(backup.BackupError):
+        backup.verify_set(path, now=NOW)
+    assert not backup.verified_sets(path.parent, now=NOW)
+
+
+def test_forward_clock_jump_does_not_prune_on_current_or_following_run(layout):
+    old = [make(layout, NOW - timedelta(days=days)) for days in (3, 2, 1)]
+    make(layout, NOW + timedelta(days=30), retention_ok=False)
+    make(layout, NOW + timedelta(days=31), retention_ok=False)
+    assert all(p.exists() for p in old)
+
+
+def test_restore_checkpoint_recovers_both_files_after_first_replacement(layout, monkeypatch):
+    data, _ = layout
+    selected = make(layout)
+    roles = data / "calendar_roles.json"
+    roles.write_text('{"rollback-only":"club"}')
+    checkpoint = data / "restore-checkpoint"
+    with closing(sqlite3.connect(data / "miles.db")) as old:
+        old.execute("INSERT INTO memories VALUES ('committed before restore')")
+        old.commit()
+        assert (data / "miles.db-wal").stat().st_size > 0
+        backup.prepare_restore(data, selected, checkpoint, now=NOW)
+    (data / "miles.db-wal").write_bytes(b"stale sidecar")
+    (data / "miles.db-shm").write_bytes(b"stale shared memory")
+    replace = backup._replace_restore_file
+
+    def interrupt(source, path):
+        replace(source, path)
+        if path.name == "miles.db":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, "_replace_restore_file", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore_pair(data, checkpoint, "selected")
+    assert roles.read_text() == '{"rollback-only":"club"}'
+    assert not list(data.glob("miles.db-*"))
+    monkeypatch.setattr(backup, "_replace_restore_file", replace)
+    backup.restore_pair(data, checkpoint, "rollback")
+    with closing(sqlite3.connect(data / "miles.db")) as conn:
+        assert conn.execute("SELECT count(*) FROM memories").fetchone() == (2,)
+    assert roles.read_text() == '{"rollback-only":"club"}'
+    backup.restore_pair(data, checkpoint, "selected")
+    with closing(sqlite3.connect(data / "miles.db")) as conn:
+        assert conn.execute("SELECT count(*) FROM memories").fetchone() == (1,)
+    assert roles.read_text() == '{"fake-calendar": "blocking"}'
+
+
+def test_timestamp_matches_producer_local_offset_and_rejects_consistent_future(layout):
+    local = NOW.astimezone(timezone(timedelta(hours=-5)))
+    path = make(layout, local)
+    assert backup.verify_set(path, now=NOW)["producer_offset_seconds"] == -18000
+    future = make(layout, local + timedelta(hours=1))
+    with pytest.raises(backup.BackupError, match="future timestamp"):
+        backup.verify_set(future, now=NOW)
+    assert backup.newest_verified(path.parent, now=NOW)[1] == path
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_cli_never_emits_an_extra_or_ambiguous_manifest_field(layout, duplicate):
+    path = make(layout)
+    manifest = path / backup.MANIFEST
+    data = json.loads(manifest.read_bytes())
+    sentinel = "synthetic-never-display"
+    if duplicate:
+        manifest.write_text(json.dumps(data).replace('"integrity": "ok"', '"integrity": "' + sentinel + '", "integrity": "ok"', 1))
+    else:
+        data["restore_test"]["unapproved"] = sentinel
+        manifest.write_text(json.dumps(data))
+    result = subprocess.run([sys.executable, "-I", str(REPO / "scripts/nightly_backup.py"),
+                             "--verify", str(path)], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert sentinel not in result.stdout + result.stderr
+
+
+def test_refuses_linked_backup_parent_and_marker(layout, tmp_path):
+    data, root = layout
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    (other / "nightly").mkdir(mode=0o700)
+    root.parent.symlink_to(other, target_is_directory=True)
+    with pytest.raises(OSError):
+        make(layout)
+    assert not list((other / "nightly").iterdir())
+    root.parent.unlink()
+    marker = data / "deployed_commit"
+    other_marker = other / "revision"
+    marker.rename(other_marker)
+    marker.symlink_to(other_marker)
+    with pytest.raises(OSError):
+        make(layout)
+    assert backup.verified_sets(root) == []
+
+
+def test_read_uses_the_same_descriptor_if_roles_path_is_substituted(layout, monkeypatch):
+    data, _ = layout
+    original = backup._require_info
+    roles = data / "calendar_roles.json"
+    inode = roles.stat().st_ino
+
+    def substitute(info, *args):
+        if info.st_ino == inode and roles.exists() and not roles.is_symlink():
+            roles.rename(data / "original.json")
+            substitute_file = data / "substitute"
+            substitute_file.write_text('{"other":"holiday"}')
+            roles.symlink_to(substitute_file)
+        return original(info, *args)
+
+    monkeypatch.setattr(backup, "_require_info", substitute)
+    result = make(layout)
+    assert (result / "calendar_roles.json").read_text() == '{"fake-calendar": "blocking"}'
+
+
+@pytest.mark.parametrize("prefix", [".scratch-", ".expired-"])
+def test_workspaces_keep_live_leases_and_reclaim_hard_killed_process(layout, prefix):
+    data, root = layout
+    backup.pi_root(data, create=True)
+    child = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import nightly_backup as b
+with b._workspace(Path(sys.argv[2]), sys.argv[3]) as work:
+    if sys.argv[3] == '.expired-':
+        ready = Path(sys.argv[2]) / 'expiry-test-source'
+        ready.mkdir(mode=0o700)
+        (ready / 'synthetic.db').write_bytes(b'synthetic')
+        ready.rename(work / 'renamed-set')
+    else:
+        (work / 'synthetic.db').write_bytes(b'synthetic')
+    print(work.name, flush=True)
+    sys.stdin.read()
+"""
+    with subprocess.Popen([sys.executable, "-I", "-c", child, str(REPO / "src"),
+                           str(root), prefix], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as proc:
+        try:
+            name = proc.stdout.readline().strip()
+            assert name.startswith(prefix)
+            backup.reclaim_workspaces(root)
+            assert list((root / name).rglob("synthetic.db"))
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+    make(layout)
+    assert not (root / name).exists()
+
+
+def test_pruning_failure_reports_publication_separately(layout, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(backup, "prune", Mock(side_effect=OSError("synthetic sensitive detail")))
+    path = make(layout, retention_ok=False)
+    assert backup.verify_set(path)
+    make(layout, retention_ok=False)
+
+
+def test_space_guard_counts_uncheckpointed_growth(layout, monkeypatch):
+    from types import SimpleNamespace
+
+    data, root = layout
+    monkeypatch.setattr(backup, "MIN_FREE", 0)
+    with closing(sqlite3.connect(data / "miles.db")) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        size = (data / "miles.db").stat().st_size
+        writer.execute("INSERT INTO memories VALUES (zeroblob(524288))")
+        writer.commit()
+        assert (data / "miles.db").stat().st_size == size
+        monkeypatch.setattr(backup.shutil, "disk_usage", lambda _: SimpleNamespace(free=5 * size))
+        with pytest.raises(backup.BackupError, match="low disk"):
+            make(layout)
+    assert not backup.verified_sets(root)
+
+
+def test_restore_checkpoint_records_empty_rebuilt_state(layout, tmp_path):
+    chosen = make(layout)
+    rebuilt = tmp_path / "rebuilt"
+    rebuilt.mkdir()
+    checkpoint = tmp_path / "checkpoint"
+    backup.prepare_restore(rebuilt, chosen, checkpoint, now=NOW)
+    backup.restore_pair(rebuilt, checkpoint, "selected")
+    assert all((rebuilt / item).is_file() for item in backup.PAYLOAD)
+    backup.restore_pair(rebuilt, checkpoint, "rollback")
+    assert not list(rebuilt.iterdir())
