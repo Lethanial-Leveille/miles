@@ -319,7 +319,7 @@ def test_backup_staleness_and_recovery(db, pushes, monkeypatch):
     sets = []
     monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _, **kw: sets[0] if sets else None)
     start = t(4)
-    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent / "backups" / "nightly", now=start)
+    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent, now=start)
     W.job_report("backup", DAY, True, "verified", now=start)
     W.job_report("backup_pull", DAY, True, "verified", now=start)
     W.job_report("backup_pull", DAY, False, "transfer failed", now=start + timedelta(hours=8))
@@ -348,9 +348,9 @@ def test_only_mac_backup_job_is_accepted_with_agent_authorization(client, pushes
 def test_enabled_backup_detects_missing_first_reports_and_recovers(db, pushes, monkeypatch):
     from pathlib import Path
 
-    root = Path(db.DB_PATH).parent / "backups" / "nightly"
+    data = Path(db.DB_PATH).parent
     started = t(4)
-    W.nightly_backup.enable_monitoring(root, now=started)
+    W.nightly_backup.enable_monitoring(data, now=started)
     W.check(now=started + timedelta(hours=35))
     assert not any("backup" in a["job"] for a in W.open_alerts())
     W.check(now=started + timedelta(hours=36))
@@ -372,3 +372,54 @@ def test_backup_clears_prior_days_without_redelivering_daily_push(db, pushes):
     assert not W.open_alerts()
     W.job_report("backup_pull", DAY, False, "transfer failed", now=t(5))
     assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("damage", ["missing marker", "damaged marker", "missing tree", "both markers"])
+def test_installed_monitor_reports_missing_or_damaged_rollout_state(db, pushes, monkeypatch, damage):
+    import shutil
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+    root = W.nightly_backup.pi_root(data)
+    marker = root / W.nightly_backup.MONITORING
+    if damage == "missing tree":
+        shutil.rmtree(root)
+    elif damage == "damaged marker":
+        marker.write_text("synthetic damage")
+    else:
+        marker.unlink()
+        if damage == "both markers":
+            (data / W.nightly_backup.ROLLOUT).unlink()
+    monkeypatch.setenv("MILES_BACKUP_MONITORING", "1")
+    now = started + timedelta(days=10)
+    W.check(now=now)
+    W.check(now=now + timedelta(minutes=5))
+    assert sum("monitoring configuration is missing or invalid" in body for _, body, _ in pushes) == 1
+
+
+def test_live_database_writes_continue_during_freshness_scan_and_win_over_stale_result(db, pushes, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    started = t(4)
+    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent, now=started)
+    now = started + timedelta(days=5)
+    day = now.date().isoformat()
+
+    def slow_scan(*args, **kwargs):
+        with closing(sqlite3.connect(db.DB_PATH, timeout=0)) as independent:
+            independent.execute("INSERT INTO agent_heartbeats (source, at) VALUES (?, ?)",
+                                ("synthetic", now.isoformat()))
+            independent.commit()
+        W.job_report("backup", day, True, "verified", now=now)
+        W.job_report("backup_pull", day, True, "verified", now=now)
+        return None
+
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", slow_scan)
+    W.check(now=now)
+    with closing(sqlite3.connect(db.DB_PATH)) as independent:
+        assert independent.execute("SELECT count(*) FROM agent_heartbeats").fetchone() == (1,)
+    assert not any(a["job"] in W.STALE_BACKUPS for a in W.open_alerts())

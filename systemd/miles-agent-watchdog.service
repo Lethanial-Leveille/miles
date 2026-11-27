@@ -9,4 +9,6 @@ User=theycallmelee
 WorkingDirectory=/home/theycallmelee/miles
 # APNS_* for the push.
 EnvironmentFile=/home/theycallmelee/miles/.env
+# Independent installation signal. A missing or damaged data marker must alert.
+Environment=MILES_BACKUP_MONITORING=1
 ExecStart=/usr/bin/python3 /home/theycallmelee/miles/scripts/agent_watchdog.py

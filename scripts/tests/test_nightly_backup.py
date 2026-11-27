@@ -35,8 +35,10 @@ def layout(tmp_path):
     return data, root
 
 
-def make(layout, now=NOW, *, retention_ok=True):
-    ok, detail = backup.create_set(*layout, now=now)
+def make(layout, now=NOW, *, retention_ok=True, elapsed=None, boot="synthetic-boot"):
+    elapsed = now if elapsed is None else elapsed
+    ok, detail = backup.create_set(*layout, now=now,
+                                   clock_sample=lambda: (boot, int(elapsed.timestamp() * 10**9)))
     assert ok is retention_ok, detail
     return layout[1] / now.strftime("%Y%m%d-%H%M%S")
 
@@ -106,7 +108,7 @@ finally:
 def test_interruption_before_publish_preserves_prior_backups(layout, monkeypatch):
     prior = make(layout, NOW - timedelta(days=20))
 
-    def interrupted(stage, destination):
+    def interrupted(stage, destination, **kwargs):
         assert not destination.exists()
         assert (stage / backup.MANIFEST).is_file()
         raise KeyboardInterrupt
@@ -193,8 +195,7 @@ def test_pi_retention_cutoff_floor_and_incomplete_set(layout):
     roles.chmod(0o600)
     manual = root / "miles-before-example.db"
     manual.touch()
-    cutoff = make(layout, NOW - timedelta(days=14), retention_ok=False)
-    (root / backup.RETENTION_CLOCK).write_text((NOW - timedelta(days=1)).isoformat())
+    cutoff = make(layout, NOW - timedelta(days=14))
     newest = make(layout)
     assert [p for _, p in backup.verified_sets(root)] == [newest, cutoff, old[-1]]
     assert manual.exists() and salvage.exists()
@@ -237,13 +238,12 @@ def test_pi_schedule_and_report_only_entry_point():
 def test_unusable_manifests_do_not_authorize_pruning_or_newest(layout):
     old = make(layout, NOW - timedelta(days=20))
     for age in (2, 1):
-        invalid = make(layout, NOW - timedelta(days=age), retention_ok=False)
+        invalid = make(layout, NOW - timedelta(days=age))
         file = invalid / backup.MANIFEST
         manifest = json.loads(file.read_bytes())
         manifest["schema_version"] += 1
         file.write_text(json.dumps(manifest))
     assert backup.newest_verified(old.parent, now=NOW)[1] == old
-    (old.parent / backup.RETENTION_CLOCK).write_text((NOW - timedelta(days=1)).isoformat())
     new = make(layout)
     assert {p for _, p in backup.verified_sets(old.parent, now=NOW)} == {old, new}
 
@@ -262,8 +262,8 @@ def test_changed_manifest_time_is_rejected_before_inventory(layout, hours):
 
 def test_forward_clock_jump_does_not_prune_on_current_or_following_run(layout):
     old = [make(layout, NOW - timedelta(days=days)) for days in (3, 2, 1)]
-    make(layout, NOW + timedelta(days=30), retention_ok=False)
-    make(layout, NOW + timedelta(days=31), retention_ok=False)
+    make(layout, NOW + timedelta(days=30), elapsed=NOW, retention_ok=False)
+    make(layout, NOW + timedelta(days=31), elapsed=NOW + timedelta(days=1), retention_ok=False)
     assert all(p.exists() for p in old)
 
 
@@ -439,3 +439,97 @@ def test_restore_checkpoint_records_empty_rebuilt_state(layout, tmp_path):
     assert all((rebuilt / item).is_file() for item in backup.PAYLOAD)
     backup.restore_pair(rebuilt, checkpoint, "rollback")
     assert not list(rebuilt.iterdir())
+
+
+def test_smaller_forward_jump_cannot_expire_a_set_one_minute_early(layout):
+    victim_at = NOW - timedelta(days=14) + timedelta(minutes=1)
+    victim = make(layout, victim_at)
+    for hours in (72, 48, 24):
+        make(layout, NOW - timedelta(hours=hours))
+    make(layout, NOW + timedelta(hours=23), elapsed=NOW, retention_ok=False)
+    assert victim.exists()
+
+
+def test_reboot_and_missing_clock_witness_start_age_again(layout):
+    victim = make(layout, NOW - timedelta(days=45))
+    for age in (2, 1):
+        make(layout, NOW - timedelta(days=age))
+    make(layout, NOW, boot="new-synthetic-boot")
+    assert victim.exists()
+    (layout[1] / backup.RETENTION_CLOCK).unlink()
+    make(layout, NOW + timedelta(days=1), boot="new-synthetic-boot")
+    assert victim.exists()
+
+
+def test_post_publication_interruption_does_not_become_idempotent_success(layout, monkeypatch):
+    original = backup.publish
+
+    def interrupted(stage, destination, **kwargs):
+        original(stage, destination, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "publish", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            make(layout)
+    published = layout[1] / NOW.strftime("%Y%m%d-%H%M%S")
+    assert backup.verify_set(published, now=NOW)
+    assert make(layout, retention_ok=False) == published
+    make(layout, NOW + timedelta(days=1))
+    assert not (layout[1] / backup.RETENTION_PENDING).exists()
+
+
+def test_abandoned_intent_for_unpublished_candidate_is_reconciled(layout, monkeypatch):
+    with monkeypatch.context() as patch:
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(backup, "publish", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            make(layout)
+    assert (layout[1] / backup.RETENTION_PENDING).exists()
+    make(layout)
+    assert not (layout[1] / backup.RETENTION_PENDING).exists()
+
+
+def test_replacing_checked_backup_parent_aborts_before_publication(layout, monkeypatch):
+    data, root = layout
+    before = make(layout, NOW - timedelta(days=1))
+    original = backup.scratch_restore
+    moved = data / "interrupted-backups"
+
+    def change_parent(snapshot, workspace):
+        outcome = original(snapshot, workspace)
+        if workspace.name.startswith(".tmp-"):
+            root.parent.rename(moved)
+            root.mkdir(parents=True, mode=0o700)
+            (root / "keep").touch()
+        return outcome
+
+    monkeypatch.setattr(backup, "scratch_restore", change_parent)
+    with pytest.raises(backup.BackupError, match="backup directory changed"):
+        make(layout)
+    assert [path.name for path in root.iterdir()] == ["keep"]
+    assert (moved / "nightly" / before.name).is_dir()
+
+
+def test_publication_rename_stays_bound_if_parent_is_moved_at_rename(layout, monkeypatch):
+    data, root = layout
+    original = os.rename
+    moved = data / "moved-backups"
+
+    def swap(src, dst, **kwargs):
+        if src == ".tmp-" + NOW.strftime("%Y%m%d-%H%M%S"):
+            assert kwargs["src_dir_fd"] == kwargs["dst_dir_fd"]
+            original(root.parent, moved)
+            root.mkdir(parents=True, mode=0o700)
+            (root / "keep").touch()
+        return original(src, dst, **kwargs)
+
+    monkeypatch.setattr(backup.os, "rename", swap)
+    with pytest.raises(backup.BackupError, match="backup directory changed"):
+        make(layout)
+    assert [p.name for p in root.iterdir()] == ["keep"]
+    old_root = moved / "nightly"
+    assert backup.verify_set(old_root / NOW.strftime("%Y%m%d-%H%M%S"), now=NOW)
+    assert backup.reconcile_retention(old_root)

@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,8 +25,10 @@ PAYLOAD = ("miles.db", "calendar_roles.json")
 MANIFEST = "MANIFEST.json"
 MIN_FREE = 1024 ** 3
 CLOCK_SKEW = timedelta(minutes=5)
-MAX_CLOCK_STEP = timedelta(hours=48)
+RETENTION_AGE = timedelta(days=14)
+CLOCK_DRIFT = timedelta(minutes=5)
 MONITORING = ".monitoring-since"
+ROLLOUT = ".nightly-backup-enabled"
 RETENTION_CLOCK = ".retention-clock"
 RETENTION_PENDING = ".retention-pending"
 MANIFEST_FIELDS = {
@@ -89,7 +92,8 @@ def _directory(path, *, parent_fd=None):
         os.close(fd)
 
 
-def pi_root(data, *, create=False):
+@contextmanager
+def _pi_directory(data, *, create=False):
     # Refuse linked descendants of the explicitly chosen data directory.
     with _directory(data) as data_fd:
         if create:
@@ -105,11 +109,32 @@ def pi_root(data, *, create=False):
                     pass
             with _directory("nightly", parent_fd=backups_fd) as root_fd:
                 _require_info(os.fstat(root_fd), stat.S_ISDIR, 0o700)
-    return data / "backups" / "nightly"
+                parent = data / "backups"
+                root = parent / "nightly"
+                anchored = ((data, data_fd), (parent, backups_fd), (root, root_fd))
+
+                def check():
+                    for path, fd in anchored:
+                        try:
+                            seen = path.lstat()
+                        except FileNotFoundError:
+                            raise BackupError("backup directory changed") from None
+                        mode = 0o700 if path == root else None
+                        _require_info(seen, stat.S_ISDIR, mode)
+                        if seen.st_mode & 0o022 or not os.path.samestat(seen, os.fstat(fd)):
+                            raise BackupError("backup directory changed")
+
+                check()
+                yield root, root_fd, check
+
+
+def pi_root(data, *, create=False):
+    with _pi_directory(data, create=create) as (root, _, __):
+        return root
 
 
 @contextmanager
-def _workspace(root, prefix):
+def _workspace(root, prefix, *, root_fd=None):
     # Hold the registry lock until the private workspace has an active lease.
     with _lock_file(root / ".work-lock") as registry:
         fcntl.flock(registry, fcntl.LOCK_EX)
@@ -122,7 +147,10 @@ def _workspace(root, prefix):
             finally:
                 # Keep the lease live and serialize deletion with reclamation.
                 fcntl.flock(registry, fcntl.LOCK_EX)
-                shutil.rmtree(work)
+                if root_fd is None:
+                    shutil.rmtree(work)
+                else:
+                    shutil.rmtree(work.name, dir_fd=root_fd)
 
 
 def reclaim_workspaces(root):
@@ -357,58 +385,149 @@ def newest_verified(root, *, now=None):
     return None
 
 
-def _write_marker(root, name, instant):
+def _write_state(root, name, payload):
     with _workspace(root, ".scratch-") as work:
-        pending = work / "timestamp"
+        pending = work / "state"
         with _create(pending) as stream:
-            stream.write(instant.astimezone(timezone.utc).isoformat().encode())
+            stream.write(json.dumps(payload, sort_keys=True).encode())
             stream.flush()
             os.fsync(stream.fileno())
         pending.replace(root / name)
         _sync_dir(root)
 
 
-def _read_marker(root, name, now):
+def _read_state(root, name):
     with _input(root / name, 0o600) as stream:
-        return _utc(stream.read().decode(), now)
+        return _strict_json(stream.read())
 
 
-def enable_monitoring(root, *, now=None):
-    with locked(root) as held:
+def _marker_since(root, name, now):
+    return _utc(_read_state(root, name), now)
+
+
+def enable_monitoring(data, *, now=None):
+    now = now or datetime.now(timezone.utc)
+    with _pi_directory(data, create=True) as (root, _, check), locked(root) as held:
         if not held:
             raise BackupError("backup already running")
-        marker = root / MONITORING
-        if not marker.exists() and not marker.is_symlink():
-            _write_marker(root, MONITORING, now or datetime.now(timezone.utc))
+        present = [(folder / marker).exists() or (folder / marker).is_symlink()
+                   for folder, marker in ((data, ROLLOUT), (root, MONITORING))]
+        if all(present):
+            monitoring_since(data, now=now, required=True)
+        elif any(present):
+            raise BackupError("incomplete monitoring state")
         else:
-            monitoring_since(root, now=now)
+            check()
+            instant = now.astimezone(timezone.utc).isoformat()
+            _write_state(data, ROLLOUT, instant)
+            check()
+            _write_state(root, MONITORING, instant)
 
 
-def monitoring_since(root, *, now=None):
-    return _read_marker(root, MONITORING, now or datetime.now(timezone.utc))
-
-
-def retention_pending(root):
-    marker = root / RETENTION_PENDING
-    return marker.exists() or marker.is_symlink()
-
-
-@contextmanager
-def retention_attempt(root, *, now=None):
-    _write_marker(root, RETENTION_PENDING, now or datetime.now(timezone.utc))
-    yield
-    (root / RETENTION_PENDING).unlink()
-    _sync_dir(root)
-
-
-def retention_clock(root, now, prior):
+def monitoring_since(data, *, now=None, required=False):
+    now = now or datetime.now(timezone.utc)
+    outside = data / ROLLOUT
     try:
-        previous = _read_marker(root, RETENTION_CLOCK, now)
+        root = pi_root(data)
     except FileNotFoundError:
-        previous = prior
-    if previous is not None and not timedelta(0) <= now - previous <= MAX_CLOCK_STEP:
-        raise BackupError("backup clock discontinuity")
-    _write_marker(root, RETENTION_CLOCK, now)
+        if required or outside.exists() or outside.is_symlink():
+            raise BackupError("backup monitoring state missing") from None
+        return None
+    inside = root / MONITORING
+    if not required and not any(p.exists() or p.is_symlink() for p in (outside, inside)):
+        return None
+    try:
+        activated = _marker_since(data, ROLLOUT, now)
+        if activated != _marker_since(root, MONITORING, now):
+            raise BackupError("backup monitoring state mismatch")
+    except FileNotFoundError:
+        raise BackupError("backup monitoring state missing") from None
+    return activated
+
+
+def _retention_intents(root):
+    try:
+        entries = _read_state(root, RETENTION_PENDING)
+    except FileNotFoundError:
+        return {}
+    if (not isinstance(entries, dict) or not entries
+            or any(not SET_NAME.fullmatch(name) or not isinstance(digest, str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in entries.items())):
+        raise BackupError("invalid retention intent")
+    return entries
+
+
+def _save_intents(root, entries):
+    if entries:
+        _write_state(root, RETENTION_PENDING, entries)
+    else:
+        (root / RETENTION_PENDING).unlink(missing_ok=True)
+        _sync_dir(root)
+
+
+def reconcile_retention(root):
+    entries = _retention_intents(root)
+    published = {}
+    for name, digest in entries.items():
+        destination = root / name
+        if destination.exists() or destination.is_symlink():
+            require_mode(destination, stat.S_ISDIR, 0o700)
+            if _file_record(destination / MANIFEST)["sha256"] != digest:
+                raise BackupError("backup identity conflict")
+            published[name] = digest
+    if entries != published:
+        _save_intents(root, published)
+    return bool(published)
+
+
+def record_retention_intent(root, name, digest):
+    entries = _retention_intents(root)
+    entries[name] = digest
+    _save_intents(root, entries)
+
+
+def complete_retention(root):
+    _save_intents(root, {})
+
+
+def _retention_sample():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return boot, time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+def aged_for_retention(root, candidates, now, sample):
+    """Only delete an exact manifest witnessed for fourteen kernel elapsed days."""
+    boot, tick = sample
+    if not isinstance(boot, str) or not boot or not _integer(tick):
+        raise BackupError("backup clock unavailable")
+    try:
+        state = _read_state(root, RETENTION_CLOCK)
+    except FileNotFoundError:
+        state = None
+    witnesses = {}
+    if state is not None:
+        if set(state) != {"boot", "tick", "wall", "witnesses"}:
+            raise BackupError("invalid retention clock")
+        if state["boot"] == boot:
+            wall = _utc(state["wall"], now)
+            old_tick = state["tick"]
+            if not _integer(old_tick) or tick < old_tick:
+                raise BackupError("backup clock discontinuity")
+            elapsed = timedelta(microseconds=(tick - old_tick) // 1000)
+            if abs(now - wall - elapsed) > CLOCK_DRIFT:
+                raise BackupError("backup clock discontinuity")
+            witnesses = state["witnesses"]
+            if (not isinstance(witnesses, dict)
+                    or any(not re.fullmatch(r"[0-9a-f]{64}", key) or not _integer(value)
+                           or value > old_tick for key, value in witnesses.items())):
+                raise BackupError("invalid retention witnesses")
+    current = {digest: witnesses.get(digest, tick) for _, _, digest in candidates}
+    _write_state(root, RETENTION_CLOCK, {"boot": boot, "tick": tick, "wall": now.isoformat(),
+                                       "witnesses": current})
+    minimum_ns = int(RETENTION_AGE.total_seconds()) * 10**9
+    return {path for created, path, digest in candidates
+            if tick - current[digest] >= minimum_ns and created < now - RETENTION_AGE}
+
 
 def _sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
@@ -418,28 +537,45 @@ def _sync_dir(path):
         os.close(fd)
 
 
-def publish(stage, destination):
+def publish(stage, destination, *, root_fd=None):
     if destination.exists() or destination.is_symlink():
         raise BackupError("set already exists")
     for path in stage.iterdir():
         with path.open("rb") as stream:
             os.fsync(stream.fileno())
     _sync_dir(stage)
-    stage.rename(destination)
+    if root_fd is None:
+        stage.rename(destination)
+    else:
+        os.rename(stage.name, destination.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
     try:
-        _sync_dir(destination.parent)
+        if root_fd is None:
+            _sync_dir(destination.parent)
+        else:
+            os.fsync(root_fd)
     except BaseException:
-        destination.rename(stage)
+        if root_fd is None:
+            destination.rename(stage)
+        else:
+            os.rename(destination.name, stage.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         raise
 
 
-def prune(root, sets, *, keep, before=None):
-    for created, path in sets[keep:]:
-        if before is not None and created >= before:
+def prune(root, sets, *, keep, eligible=None, check=None, root_fd=None):
+    for _, path in sets[keep:]:
+        if eligible is not None and path not in eligible:
             continue
         # Move the whole set out of the verified namespace before removing files.
-        with _workspace(root, ".expired-") as trash:
-            path.rename(Path(trash) / path.name)
+        if check is not None:
+            check()
+        with _workspace(root, ".expired-", root_fd=root_fd) as trash:
+            if check is not None:
+                check()
+            if root_fd is None:
+                path.rename(trash / path.name)
+            else:
+                with _directory(trash.name, parent_fd=root_fd) as trash_fd:
+                    os.rename(path.name, path.name, src_dir_fd=root_fd, dst_dir_fd=trash_fd)
 
 
 def cleanup_staging(root, prefix):
@@ -450,21 +586,34 @@ def cleanup_staging(root, prefix):
                 shutil.rmtree(item)
 
 
-def create_set(data, root, *, now=None):
+def create_set(data, root, *, now=None, clock_sample=None):
     """Return (ok, safe detail). A skipped overlapping run returns (None, detail)."""
     now = now or datetime.now().astimezone()
-    name = now.strftime("%Y%m%d-%H%M%S")
+    clock_sample = clock_sample or _retention_sample
     if root == data / "backups" / "nightly":
-        pi_root(data, create=True)
+        with _pi_directory(data, create=True) as (anchored, root_fd, check):
+            return _create_set(data, anchored, now, clock_sample, check, root_fd)
+    return _create_set(data, root, now, clock_sample, lambda: None, None)
+
+
+def _create_set(data, root, now, clock_sample, check, root_fd):
+    name = now.strftime("%Y%m%d-%H%M%S")
+    check()
     with locked(root) as held:
         if not held:
             return None, "backup already running"
+        check()
         cleanup_staging(root, ".tmp-")
         reclaim_workspaces(root)
+        pending = reconcile_retention(root)
+        try:
+            sampled = clock_sample()
+        except LOCAL_ERRORS:
+            sampled = None
         destination = root / name
         if destination.exists() or destination.is_symlink():
             verify_set(destination, now=now)
-            if retention_pending(root):
+            if pending:
                 return False, f"{name} verified; retention failed"
             return True, f"{name} already verified"
         db_path = data / "miles.db"
@@ -484,6 +633,7 @@ def create_set(data, root, *, now=None):
         if roles is not None:
             _roles(roles)
         stage = root / (".tmp-" + name)
+        check()
         stage.mkdir(mode=0o700)
         try:
             snapshot = stage / "miles.db"
@@ -503,6 +653,7 @@ def create_set(data, root, *, now=None):
                 with _create(stage / "calendar_roles.json") as stream:
                     stream.write(roles)
             restore_test = scratch_restore(snapshot, stage)
+            check()
             restore_test["live_counts_at_backup"] = counts
             files = {key: _file_record(stage / key) for key in PAYLOAD if (stage / key).exists()}
             (stage / ".work-lock").unlink()
@@ -517,21 +668,29 @@ def create_set(data, root, *, now=None):
             with _create(stage / MANIFEST) as stream:
                 stream.write(json.dumps(manifest, sort_keys=True).encode() + b"\n")
             if roles is not None:
-                inspect_set(stage, name=name, now=now)
-            publish(stage, destination)
+                _, digest = inspect_set(stage, name=name, now=now)
+                record_retention_intent(root, name, digest)
+            check()
+            publish(stage, destination, root_fd=root_fd)
         finally:
+            check()
             if stage.exists():
                 shutil.rmtree(stage)
         if roles is None:
             return False, f"{name} missing calendar roles"
         try:
-            with retention_attempt(root, now=created):
-                sets = verified_sets(root, now=now)
-                if not any(path == destination for _, path in sets):
-                    raise BackupError("new set failed retention verification")
-                prior = next((at for at, path in sets if path != destination), None)
-                retention_clock(root, created, prior)
-                prune(root, sets, keep=3, before=created - timedelta(days=14))
+            check()
+            candidates = _verified_candidates(root, now=now)
+            sets = [(at, path) for at, path, _ in candidates]
+            if not any(path == destination for _, path in sets):
+                raise BackupError("new set failed retention verification")
+            check()
+            if sampled is None:
+                raise BackupError("backup clock unavailable")
+            eligible = aged_for_retention(root, candidates, created, sampled)
+            prune(root, sets, keep=3, eligible=eligible, check=check, root_fd=root_fd)
+            check()
+            complete_retention(root)
         except (*LOCAL_ERRORS, KeyboardInterrupt):
             return False, f"{name} verified; retention failed"
         return True, f"{name} verified"

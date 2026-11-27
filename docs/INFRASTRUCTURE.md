@@ -584,20 +584,36 @@ A database only salvage set is incomplete and needs a separate recovery decision
 
 ### Enable monitoring and handle clock failures
 
-During a separately approved rollout, run
-`python3 scripts/nightly_backup.py --enable-monitoring` as the backup
-service account before enabling the backup timer or the Mac pull. It writes
-a private, durable start marker outside SQLite. A missing first backup or
-first Mac pull is then detected even without a job report. Repeating the
-command preserves the first start time.
+During a separately approved rollout, configure the installed watchdog unit
+with `MILES_BACKUP_MONITORING` set, as in the checked in service. Confirm the
+running scheduler uses that unit. Run
+`python3 scripts/nightly_backup.py --enable-monitoring` as the backup service
+account before enabling the backup timer or the Mac pull. It writes matching
+private start records at `data/.nightly-backup-enabled` and
+`data/backups/nightly/.monitoring-since`, both outside SQLite. Preserve both.
+The watchdog detects missing or damaged records even if the entire backup
+directory disappears. Restore a lost record from a verified copy or recover
+activation explicitly with the owner's approval. Repeating the enable command
+with intact records preserves the original start time.
 
-A clock discontinuity can allow a complete set to be published while blocking
-retention and raising a failure report. Confirm the Pi time independently
-before resuming pruning. After a verified clock correction or extended outage,
-pause the backup timer and stop the active service. Preserve the old
-`data/backups/nightly/.retention-clock` privately and atomically replace it
-with the confirmed current UTC ISO timestamp in a mode `0600` file owned by
-the backup service account. Leave ambiguous sets in place for review.
+Age based pruning on the Pi requires both a valid manifest age and evidence
+that the exact verified manifest has been present for fourteen elapsed days
+on the current Linux boot clock. A reboot or missing witness state restarts
+the observation period and may keep additional copies. Wall clock jumps
+that disagree with elapsed time block pruning, preserve the published set
+and report retention failure. An interrupted post publication run also
+leaves a durable intent, which an idempotent retry reports as incomplete.
+Before recovering from clock damage, stop the backup timer and active
+service, confirm the Pi time independently and preserve the old
+`data/backups/nightly/.retention-clock` privately. A separately approved
+reset can archive that state and let the next run build new witnesses.
+Do not edit elapsed evidence to make old sets eligible sooner.
+
+The Pi checks directory identity through a held descriptor and anchors
+publication and expiration renames to it. Avoid manual moves and permission
+changes while a job is running. These safeguards protect against ordinary
+interference. The backup account owns the tree and can still deliberately
+alter its data, markers or directory entries.
 
 ### Prepare, replace and recover the pair
 

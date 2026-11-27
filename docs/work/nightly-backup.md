@@ -294,3 +294,50 @@ the scan duration. The write lock is confirmed offline.
   still require real hardware or privileged checks. FileVault, the local
   destination outside cloud sync and the systemd installer remain rollout
   prerequisites.
+
+## Final focused corrections
+
+The canonical backend feature branch fast forwarded to the exact independent
+verification commit `c47522f` from the separate local checkout. The duplicate
+handoff matched the committed blob. The verification commit also has the local
+reference `docs/nightly-backup-independent-verification`. The paired Mac head
+is `bfe4384` on `feature/backup-pull`. Its required backend verifier SHA-256 is
+`a1020d412526c2cf5c39d9f290e50d425e78c2e2379ff9220803978db5b92d50`.
+
+- The installed watchdog declares monitoring expected independently of the
+  backup tree and SQLite. Enablement writes matching private records in the
+  data directory and the backup tree. Missing or damaged rollout state
+  produces a deduplicated configuration alert, including loss of both records.
+- The Pi requires fourteen elapsed days of observation of the exact verified
+  manifest on the current Linux boot before age based deletion. Wall clock
+  jumps block pruning and report failure. Missing witness state or a reboot
+  starts observation again, so additional copies may be kept. The Mac keeps
+  ambiguous count boundary ties and does not prune on a backdated publication.
+- Both hosts sync retention intent with the selected name and digest before
+  publication. Startup reconciles intent with published identities. A retry
+  reports pending published work as incomplete until a later retention pass
+  succeeds. Aborted unpublished intent can be reclaimed safely.
+- Full filesystem freshness verification runs outside the live SQLite
+  write transaction. The alert transaction rereads Mac reports and ignores
+  the Pi scan result if its report changed during verification. An independent
+  SQLite connection committed during the synthetic scan.
+- The Pi holds and rechecks the validated directory descriptors and performs
+  publication and expiration renames relative to the held root. Tests move
+  the parent both before publication and at the rename boundary. Ordinary
+  interference does not redirect destructive operations. A malicious process
+  running as the backup account can still edit its own data or substitute
+  entries inside its private tree.
+
+Synthetic regression results on macOS were 77 backend tests under Python 3.13
+and 15 Mac tests under Python 3.14. The backend command was
+`python -m pytest -q scripts/tests/test_nightly_backup.py src/tests/test_agent_watchdog.py src/tests/test_mic_watchdog.py`
+with a disposable home. The Mac command was
+`python3 -m pytest -q scripts/tests/test_backup_pull.py` with
+`MILES_TEST_BACKUP_VERIFIER` pointing to the paired verifier. Plist lint,
+loader shell syntax and Git whitespace checks passed.
+
+Leave focused independent verification to Claude. Supply the backend diff
+after `c47522f` and the Mac range `3109e0d..bfe4384`. The Linux boot clock
+path and actual installed watchdog setting were simulated locally and still
+need verification in an authorized environment. Phase acceptance and rollout
+remain on hold. No production access, installation or publication occurred.

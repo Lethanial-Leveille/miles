@@ -22,6 +22,7 @@ login_expired() is the one way any part of the system says a saved login
 the exact command that fixes it and the job that failed.
 """
 
+import os
 import sqlite3
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -210,43 +211,63 @@ def _why_late(conn, job, day, now):
 
 def _backup_monitor_alert(conn, now, job, reason):
     cur = conn.execute(
-        "INSERT OR IGNORE INTO watchdog_alerts (job, day, reason, created_at) VALUES (?, ?, ?, ?)",
-        (job, now.date().isoformat(), reason, _iso(now)))
-    conn.commit()
-    return [_alert_push(conn, cur.lastrowid)] if cur.rowcount else []
+        "INSERT OR IGNORE INTO watchdog_alerts (job, day, reason, created_at) "
+        "VALUES (?, ?, ?, ?)", (job, now.date().isoformat(), reason, _iso(now)))
+    return [cur.lastrowid] if cur.rowcount else []
+
+
+def _pi_report_state(conn):
+    return [tuple(row) for row in conn.execute(
+        "SELECT day, reported_at, ok, detail FROM agent_jobs "
+        "WHERE job = 'backup' ORDER BY reported_at DESC, day DESC LIMIT 1"
+    )]
+
+
+def _backup_alerts(conn, now, activated, observed_pi, before_scan):
+    alert_ids = []
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if activated is None:
+            return _backup_monitor_alert(
+                conn, now, "backup_monitor", "Backup monitoring configuration is missing or invalid.")
+        conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
+                     "WHERE job = 'backup_monitor' AND resolved_at IS NULL", (_iso(now),))
+        newest_pull = conn.execute(
+            "SELECT MAX(reported_at) FROM agent_jobs WHERE job = 'backup_pull' AND ok = 1"
+        ).fetchone()[0]
+        pulled = datetime.fromisoformat(newest_pull) if newest_pull else None
+        for (job, (label, limit)), observed in zip(STALE_BACKUPS.items(), (observed_pi, pulled)):
+            # A Pi report committed during the scan belongs to a newer observation.
+            # Apply neither a stale alert nor a stale resolution for that job.
+            if job == "backup_stale" and _pi_report_state(conn) != before_scan:
+                continue
+            age = now - max(activated, observed) if observed is not None else now - activated
+            if observed is not None and age < timedelta(hours=limit):
+                conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
+                             "WHERE job = ? AND resolved_at IS NULL", (_iso(now), job))
+            if age >= timedelta(hours=limit):
+                alert_ids.extend(_backup_monitor_alert(
+                    conn, now, job, f"{label} is stale ({int(age.total_seconds() // 3600)} hours)."))
+    return alert_ids
 
 
 def _check_backup_age(conn, now):
     data = Path(database.DB_PATH).parent
+    required = "MILES_BACKUP_MONITORING" in os.environ
     try:
-        root = nightly_backup.pi_root(data)
-        activated = nightly_backup.monitoring_since(root, now=now)
-    except FileNotFoundError:
-        return []
+        activated = nightly_backup.monitoring_since(data, now=now, required=required)
     except nightly_backup.LOCAL_ERRORS:
-        # A broken activation marker is itself a monitor failure, not a silent disable.
-        return _backup_monitor_alert(conn, now, "backup_monitor", "Backup monitoring configuration is invalid.")
-    conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
-                 "WHERE job = 'backup_monitor' AND resolved_at IS NULL", (_iso(now),))
-    try:
-        latest_set = nightly_backup.newest_verified(root, now=now)
-    except nightly_backup.LOCAL_ERRORS:
-        latest_set = None
-    pulled = conn.execute(
-        "SELECT MAX(reported_at) FROM agent_jobs WHERE job = 'backup_pull' AND ok = 1"
-    ).fetchone()[0]
-    latest = (latest_set[0] if latest_set else None, datetime.fromisoformat(pulled) if pulled else None)
-    pushed = []
-    for (job, (label, limit)), observed in zip(STALE_BACKUPS.items(), latest):
-        age = now - max(activated, observed) if observed is not None else now - activated
-        if observed is not None and age < timedelta(hours=limit):
-            conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
-                         "WHERE job = ? AND resolved_at IS NULL", (_iso(now), job))
-        if age >= timedelta(hours=limit):
-            pushed.extend(_backup_monitor_alert(
-                conn, now, job, f"{label} is stale ({int(age.total_seconds() // 3600)} hours)."))
-    conn.commit()
-    return pushed
+        alert_ids = _backup_alerts(conn, now, None, None, None)
+    else:
+        if activated is None:
+            return []
+        before_scan = _pi_report_state(conn)
+        try:
+            latest = nightly_backup.newest_verified(nightly_backup.pi_root(data), now=now)
+        except nightly_backup.LOCAL_ERRORS:
+            latest = None
+        alert_ids = _backup_alerts(conn, now, activated, latest[0] if latest else None, before_scan)
+    return [_alert_push(conn, alert_id) for alert_id in alert_ids]
 
 
 def check(now=None):

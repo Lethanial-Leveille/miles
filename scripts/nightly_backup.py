@@ -48,7 +48,7 @@ def main():
         return int(ok is False)
     try:
         if args.enable_monitoring:
-            backup.enable_monitoring(backup.pi_root(data, create=True))
+            backup.enable_monitoring(data)
             print("Backup freshness monitoring enabled.")
         elif args.newest:
             latest = backup.newest_verified(backup.pi_root(data))
