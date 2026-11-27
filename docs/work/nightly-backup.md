@@ -146,7 +146,151 @@ reviewed pairing.
   Pi storage remain rollout checks. FileVault and the privileged installer
   remain owner prerequisites.
 
-Independent verification of these corrections remains pending. Supply the
-fresh reviewer the backend range from `fdeaeef`, the Mac range
-`32d2795..3109e0d`, the preserved review, and the approved contract. Keep
-phase acceptance and production rollout on hold.
+## Focused independent verification
+
+**Hold phase acceptance and rollout.** Verified backend `8bd3fb2` and Mac
+`3109e0d` against the ten findings preserved in `fdeaeef`. Six findings
+are resolved and four are partially resolved. One new finding affects
+concurrent database writes. Source locations refer to the corrected revisions.
+The backend verifier SHA-256 matches the corrected pairing recorded above.
+
+### High severity findings from the original review
+
+1. **Verified retention floors and newest selection. Resolved.**
+   Backend `src/nightly_backup.py:315` uses the full scratch restore check
+   for retention, and line 353 does the same for newest selection. Both the
+   Pi at line 528 and the Mac at `scripts/backup_pull.py:117` require the
+   newly published set to pass before pruning. The Pi keeps three and the
+   Mac keeps seven fully verified sets. The Pi regression at
+   `scripts/tests/test_nightly_backup.py:237` confirms that two bad schema
+   manifests with intact payload hashes cannot displace an older good copy
+   or win selection. The Mac regression at `scripts/tests/test_backup_pull.py:184`
+   preserves the oldest verified copy when a more recent manifest is invalid.
+
+2. **Missing first backup or pull. Partially resolved.** The enable command
+   at backend `scripts/nightly_backup.py:50` establishes a durable marker
+   outside SQLite. The regression at `src/tests/test_agent_watchdog.py:348`
+   starts without either report and checks both deadlines, daily deduplication
+   and recovery. Once enabled, missing the first run or restoring an earlier
+   SQLite image leaves the marker in place. The monitor still treats a missing
+   marker or missing nightly directory as disabled at
+   `src/agent_watchdog.py:224`. Removing the marker in a synthetic activated
+   installation made both checks silent ten days later. Keep a durable record
+   of enablement independent of the backup tree so its disappearance raises a
+   monitor failure. Add a regression for loss of the active marker or tree.
+
+3. **Manifest time and clock changes. Partially resolved.** Backend
+   `src/nightly_backup.py:233` rejects timestamps more than five minutes in
+   the future and line 240 checks UTC time against the name and producer offset.
+   Tests at `scripts/tests/test_nightly_backup.py:252` and line 306 cover
+   changed times in either direction, a valid local offset and a future time
+   with a matching name. The test at line 263 covers a thirty day forward
+   jump and the next run. The retention guard at `src/nightly_backup.py:409`
+   still accepts up to forty eight hours between runs. In a separate daily
+   fixture, a twenty three hour forward adjustment produced a forty six hour
+   fifty nine minute step. A set one minute short of fourteen days was pruned,
+   and the run reported success. Require time trusted independently of the
+   current wall clock before destructive age based pruning, or defer deletion
+   while the clock is uncertain. Regress a jump greater than ordinary schedule
+   drift and below the current limit.
+
+4. **Writer quiescence and interrupted restore. Resolved for the local
+   procedure.** Backend `docs/INFRASTRUCTURE.md:596` requires a persistent
+   writer hold, explicitly stops the active backup oneshot and checks unit
+   state and other writers. At `src/nightly_backup.py:553` preparation syncs
+   and publishes both recovery pairs. The replay path verifies checkpoint
+   hashes before removing sidecars and verifies the final pair at line 644.
+   The regression at `scripts/tests/test_nightly_backup.py:270` interrupts
+   after the database rename with old roles still present, checks removal of
+   stale sidecars, and successfully replays both choices. The rollback
+   includes a committed WAL row. The empty rebuilt target test at line 432
+   verifies selected restore and rollback to the empty state. Actual service
+   quiescence and writer holds across reboot remain privileged rollout checks.
+
+### Medium severity findings from the original review
+
+5. **Mac identity check. Resolved.** Backend `scripts/nightly_backup.py:56`
+   emits the verified name and digest. Mac `scripts/backup_pull.py:103`
+   checks the digest before an idempotent success and line 111 checks it before
+   publishing an incoming set. Mac tests at `scripts/tests/test_backup_pull.py:199`
+   and line 217 exercise both mismatches. The existing copy survives a
+   same name conflict and a divergent transfer is removed.
+
+6. **Manifest confidentiality. Resolved.** Backend
+   `src/nightly_backup.py:208` rejects duplicate JSON keys and line 269
+   enforces exact manifest fields, with nested checks at lines 276 and 289.
+   `scripts/nightly_backup.py:59` projects the restore report onto approved
+   fields. The CLI regression at `scripts/tests/test_nightly_backup.py:317`
+   confirms rejection and verifies that neither output stream contains its
+   synthetic sentinel.
+
+7. **Linked paths and validated inputs. Partially resolved.** Backend
+   `src/nightly_backup.py:92` rejects an existing linked backups ancestor.
+   The revision and roles reads at lines 474 and 480 use the same checked
+   descriptors throughout. Tests at `scripts/tests/test_nightly_backup.py:333`
+   and line 352 cover these cases. The backup root lookup ends by closing the
+   checked directory descriptors and returning a path at
+   `src/nightly_backup.py:108`. The lock, publication and prune at lines
+   459, 521 and 534 then resolve that path again. If another process running
+   as the backup account replaces the parent after validation, later
+   operations can still cross into a different private tree. Keep the root
+   anchored through the last mutation and regress a parent change after
+   validation.
+
+8. **Abandoned workspace cleanup and retention reporting. Partially resolved.**
+   Backend `src/nightly_backup.py:112` leases scratch and expiry workspaces
+   and line 128 reclaims them once the lease is gone. The hard kill regression
+   at `scripts/tests/test_nightly_backup.py:372` preserves live work and
+   reclaims it after process death. The tests at line 406 and Mac
+   `scripts/tests/test_backup_pull.py:228` verify that an ordinary prune
+   failure preserves the published copy and remains a failure on retry.
+   There is still a gap between publication and recording pending retention
+   at backend `src/nightly_backup.py:521` and line 528, and Mac
+   `scripts/backup_pull.py:112` and line 117. An independent interruption
+   probe immediately after Mac publication left eight copies and the retry
+   reported `already verified`. The Pi also returned success on a same set
+   repeat after that interruption. Record retention intent before publishing
+   a complete set and reconcile the marker against the published identity
+   on startup. Regress interruption at that boundary on both hosts.
+
+9. **Alerts from prior days. Resolved.** Backend `src/agent_watchdog.py:169`
+   closes prior unresolved alerts for the successful backup job and retains
+   the rows for deduplication. `src/tests/test_agent_watchdog.py:368`
+   verifies recovery on a later day and no repeat push for a day that
+   already raised an alert.
+
+10. **Space guard for WAL growth. Resolved.** Backend
+    `src/nightly_backup.py:490` reads logical SQLite page count and page
+    size in the pinned read view and applies the larger of the contractual
+    reserve and five times that logical size. The regression at
+    `scripts/tests/test_nightly_backup.py:415` holds committed growth in
+    the WAL, supplies enough synthetic space for the old main file only,
+    and verifies the run fails before publication.
+
+### New high severity finding
+
+**Freshness verification holds the live SQLite write lock during a disk
+scan.** Backend `src/agent_watchdog.py:229` starts a write transaction
+with an alert update before full scratch verification at line 232. The
+transaction persists until the commits at lines 215 or 248. A second
+connection to a synthetic WAL database could not insert during that scan,
+even with no alert row to update. The same insert succeeded after the check
+returned. The scan can read, hash, validate and copy a full snapshot or
+fall back across multiple candidates on every watchdog interval. Other
+writers can time out while it runs. Collect filesystem verification results
+before any watchdog write, commit alert updates in a short transaction and
+regress a concurrent writer during the scan. Pi hardware will determine
+the scan duration. The write lock is confirmed offline.
+
+### Verification and rollout conditions
+
+- The independent run passed all 66 targeted backend tests on Python 3.13
+  with a disposable home and all 13 Mac tests on Python 3.14 with the
+  paired verifier and offline transport. Plist lint, loader shell syntax
+  and both revision ranges passed whitespace checks.
+- Actual timer and launchd execution, wake catch up, SSH access and timeouts
+  over Tailscale, reporting and push delivery, Pi verification cost,
+  storage durability across power loss, and the writer hold across reboot
+  still require real hardware or privileged checks. FileVault, the local
+  destination outside cloud sync and the systemd installer remain rollout
+  prerequisites.
