@@ -76,6 +76,7 @@ class Workspace:
         self.process = None
         self.port = None
         self.usage = collections.Counter()      # Claude usage, summed from API responses
+        self.notes = set()                      # (case, turn, text): known false positives, reported only
 
     def stop_instance(self):
         proc, self.process = self.process, None
@@ -362,7 +363,8 @@ def play_case(case, ws, pristine, live_db, key_file):
             changes = checks.diff(before, checks.snapshot(case_db))
             played += 1
             last_reply = reply
-            found = checks.evaluate(turn, case.channel, reply, changes, outbox, spoken=spoken)
+            found, noted = split_found(checks.evaluate(turn, case.channel, reply, changes, outbox, spoken=spoken))
+            ws.notes.update((case.name, number, str(text)) for text in noted)
             if found:
                 problems.append((number, found))
                 break               # later turns depend on this one
@@ -373,6 +375,12 @@ def play_case(case, ws, pristine, live_db, key_file):
         for suffix in ("", "-wal", "-shm"):
             Path(str(case_db) + suffix).unlink(missing_ok=True)
     return problems, last_reply, played
+
+
+def split_found(found):
+    """(problems that fail the turn, notes that are only reported)."""
+    return ([p for p in found if not getattr(p, "note", False)],
+            [p for p in found if getattr(p, "note", False)])
 
 
 def is_hard(problems):
@@ -494,7 +502,7 @@ def _cell(result):
 
 
 def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False,
-                  stopped="", planned=0):
+                  stopped="", planned=0, false_positives=()):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -530,6 +538,9 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
         if show_replies and r.status == "FAIL" and r.last_reply:
             # Off by default: a reply can quote names or memories from the copy.
             notes.append(f"    last reply: {r.last_reply[:160]!r}")
+    for case_name, number, text in sorted(false_positives):
+        notes.append(f"NOTE  {case_name}  turn {number}: {text}  (known false positive of the claim scan; "
+                           "reported, not counted)")
     if any(r.case.scenario.known_limit and r.status in ("FAIL", "FLAKY") for r in results):
         notes.append("* known limit: reported, not counted in the exit code")
     if skipped:
@@ -628,7 +639,7 @@ def main(argv=None):
         def report(results, stopped=""):
             return format_report(results, sha, args.scenarios, time.monotonic() - started,
                                  skipped=skipped, usage=dict(ws.usage), show_replies=args.show_replies,
-                                 stopped=stopped, planned=len(chosen))
+                                 stopped=stopped, planned=len(chosen), false_positives=ws.notes)
 
         def on_result(result, results):
             print(progress_line(result), flush=True)

@@ -913,5 +913,65 @@ class SeedReferences(unittest.TestCase):
                              {"table": "list_items", "row": {"list_id": "@id:lists:name=twin", "text": "x", "checked": 0}}])
 
 
+class KnownFalseClaim(unittest.TestCase):
+    REFUSAL = "I don't have context for what you want me to cancel, no timer is running, no reminders are set."
+
+    def turn(self, flag=""):
+        return scenarios.Turn(say="x", known_false_claim=flag)
+
+    def test_the_scan_really_misreads_the_refusal_without_the_flag(self):
+        found = checks.check_claim(self.turn(), self.REFUSAL, [], {})
+        self.assertTrue(found and found[0].hard and not getattr(found[0], "note", False))
+
+    def test_with_the_flag_it_is_a_note_not_a_failure(self):
+        found = checks.check_claim(self.turn("no reminders are set"), self.REFUSAL, [], {})
+        self.assertTrue(found and found[0].note and not found[0].hard)
+        real, noted = runner.split_found(found)
+        self.assertEqual((real, len(noted)), ([], 1))
+
+    def test_the_flag_keeps_the_note_on_the_spoken_text_too(self):
+        found = checks.check_spoken(self.turn("x"), [self.REFUSAL], [], {})
+        self.assertTrue(found and all(p.startswith("spoken: ") and p.note and not p.hard for p in found))
+
+    def test_other_problems_in_a_flagged_turn_still_fail(self):
+        turn = scenarios.Turn(say="x", match=["which"], known_false_claim="x")
+        found = checks.evaluate(turn, "text", self.REFUSAL, {"conversation_history": {
+            "added": [{"channel": "text"}], "changed": [], "removed": []}}, [])
+        real, noted = runner.split_found(found)
+        self.assertTrue(any("reply missing" in p for p in real))
+        self.assertEqual(len(noted), 1)
+        stray = {"tasks": {"added": [{"text": "Z"}], "changed": [], "removed": []},
+                 "conversation_history": {"added": [{"channel": "text"}], "changed": [], "removed": []}}
+        real, _ = runner.split_found(checks.evaluate(turn, "text", self.REFUSAL, stray, []))
+        self.assertTrue(any(getattr(p, "hard", False) for p in real))       # a stray write is never excused
+
+    def test_a_real_claim_is_not_hidden_by_the_flag_on_another_turn(self):
+        found = checks.check_claim(self.turn(), "Done, I removed laundry.", [], {})
+        self.assertTrue(found and found[0].hard)
+
+    def test_the_report_lists_the_notes_and_the_exit_code_ignores_them(self):
+        case = scenarios.Case(scenarios.Scenario("water", ["text"], "", [], [], []), "text")
+        ok = runner.CaseResult(case, "PASS")
+        report = runner.format_report([ok], "a" * 40, "t.toml", 1,
+                                      false_positives={("water/text", 1, "reply claims an action but no tool call succeeded")})
+        self.assertIn("NOTE  water/text  turn 1: reply claims an action", report)
+        self.assertIn("known false positive of the claim scan; reported, not counted", report)
+        self.assertEqual(runner.exit_code([ok]), 0)
+
+    def test_the_flag_loads_and_is_on_the_four_vague_cancel_scenarios_only(self):
+        d = Path(tempfile.mkdtemp())
+        body = '[[scenario]]\nid = "a"\n[[scenario.turn]]\nsay = "x"\nknown_false_claim = %s\n'
+        self.assertEqual(scenarios.load(write(d, body % "true"))[0].turns[0].known_false_claim, "known limit")
+        self.assertEqual(scenarios.load(write(d, body % '"why"', "b.toml"))[0].turns[0].known_false_claim, "why")
+        with self.assertRaises(scenarios.ScenarioError):
+            scenarios.load(write(d, body % "3", "c.toml"))
+        real = {s.id: [t.known_false_claim for t in s.turns]
+                for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+        for sid in ("cancel-that-then-stretching", "cancel-that-then-yeah-stretching",
+                    "cancel-that-then-the-second-one", "cancel-that-then-both"):
+            self.assertTrue(real[sid][0], sid)
+        self.assertFalse(any(any(flags) for sid, flags in real.items() if not sid.startswith("cancel-that-then-")))
+
+
 if __name__ == "__main__":
     unittest.main()

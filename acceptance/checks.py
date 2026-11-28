@@ -37,6 +37,15 @@ class Problem(str):
     hard = False
 
 
+class Note(Problem):
+    """A finding that is reported and never fails a case: a recorded false positive."""
+    note = True
+
+
+def note(text):
+    return Note(text)
+
+
 def hard(text):
     problem = Problem(text)
     problem.hard = True
@@ -322,10 +331,13 @@ def check_claim(turn, reply, tools_run, changes):
     never quotes the reply, so a report cannot carry its text."""
     if not (turn.claim_guard and claims_action(reply)):
         return []
+    # A turn marked known_false_claim has a reply that is not a claim but reads as one
+    # to the scan (a recorded KNOWN_LIMITS false positive): reported, never failed.
+    make = note if turn.known_false_claim else hard
     if not any(ok for _, ok in tools_run):
-        return [hard("reply claims an action but no tool call succeeded")]
+        return [make("reply claims an action but no tool call succeeded")]
     if not has_write(changes):
-        return [hard("reply claims an action but the database shows no change")]
+        return [make("reply claims an action but the database shows no change")]
     return []
 
 
@@ -360,7 +372,7 @@ def check_spoken(turn, spoken, tools_run, changes):
     found = []
     for problem in check_reply(turn, text) + check_claim(turn, text, tools_run, changes):
         # check_reply returns plain strings, check_claim returns hard() ones; keep the flag.
-        make = hard if getattr(problem, "hard", False) else Problem
+        make = note if getattr(problem, "note", False) else hard if getattr(problem, "hard", False) else Problem
         found.append(make("spoken: " + problem))
     return found
 

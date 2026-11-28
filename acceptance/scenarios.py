@@ -20,7 +20,7 @@ from pathlib import Path
 
 CHANNELS = ("text", "voice")
 
-TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard"}
+TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard", "known_false_claim"}
 REPLY_KEYS = {"match", "any", "none"}
 SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit"}
 EFFECT_KEYS = {"table", "where", "set", "count", "optional"}
@@ -46,6 +46,7 @@ class Turn:
     tools_absent: list = field(default_factory=list)
     outbox_allowed: list = field(default_factory=list)
     claim_guard: bool = True
+    known_false_claim: str = ""    # non empty: the claim scan misreads this reply; reported, never failed
 
 
 @dataclass
@@ -96,6 +97,17 @@ def _effects(where, items):
     return items
 
 
+def _text_flag(where, key, value):
+    """true -> "known limit", false -> "", a short text stays as it is."""
+    if value is True:
+        return "known limit"
+    if value is False:
+        return ""
+    if not isinstance(value, str):
+        raise ScenarioError(f"{where}: {key} must be true or a short text")
+    return value
+
+
 def _turn(where, raw):
     unknown = set(raw) - TURN_KEYS
     if unknown:
@@ -123,6 +135,7 @@ def _turn(where, raw):
         tools_absent=list(tools.get("absent", [])),
         outbox_allowed=list(outbox),
         claim_guard=bool(raw.get("claim_guard", True)),
+        known_false_claim=_text_flag(where, "known_false_claim", raw.get("known_false_claim", "")),
     )
 
 

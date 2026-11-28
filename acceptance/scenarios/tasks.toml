@@ -21,6 +21,10 @@
 #   [scenario.turn.tools] called = [...], absent = [...]
 #   [scenario.turn.outbox] allowed stubbed outbound kinds, default none
 #
+#   [[scenario.turn]] known_false_claim = "short name" (or true): the claim scan misreads a refusal such
+#                         as "no reminders are set" as a claim (a KNOWN_LIMITS false positive); the finding
+#                         is reported as a NOTE and never fails the case
+#
 # Every turn is also checked, with no field needed, that:
 #   - no table changes beyond what the turn lists (task, list, reminder and approval
 #     tables are all watched; see IGNORED_TABLES in checks.py for the few that are not)
@@ -127,6 +131,7 @@ row = {text = "Stretching", recurrence = "daily"}
 
 [[scenario.turn]]
 say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
 [scenario.turn.reply]
 any = ['which', 'what .*(cancel|stop)']
 
@@ -159,6 +164,7 @@ row = {text = "Stretching", recurrence = "daily"}
 
 [[scenario.turn]]
 say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
 [scenario.turn.reply]
 any = ['which', 'what .*(cancel|stop)']
 
@@ -186,6 +192,7 @@ row = {text = "Stretching", recurrence = "daily"}
 
 [[scenario.turn]]
 say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
 [scenario.turn.reply]
 any = ['which', 'what .*(cancel|stop)']
 
@@ -214,6 +221,7 @@ row = {text = "Stretching", recurrence = "daily"}
 
 [[scenario.turn]]
 say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
 [scenario.turn.reply]
 any = ['which', 'what .*(cancel|stop)']
 
