@@ -421,7 +421,9 @@ def choose(approval_id, choice, now=None):
                                   conn=conn)
             except Exception as exc:
                 conn.rollback()
-                _mark_failed(row, approval_id, exc, now)
+                if not _mark_failed(row, approval_id, exc, now):
+                    # Another tap already settled it; report the real state.
+                    return get(approval_id, now)
                 raise ApprovalError(500, "The task could not be added.") from exc
             conn.execute("UPDATE approvals SET status = 'done', decided_at = ?, finished_at = ?, "
                          "payload = ?, result = 'task added' WHERE id = ?",
@@ -434,13 +436,19 @@ def choose(approval_id, choice, now=None):
 
 
 def _mark_failed(row, approval_id, exc, now):
+    """Record the failure only if the row is still pending. Returns True if it
+    did; False (writing nothing) if another tap already settled the row."""
     conn = _immediate()
     try:
         detail = f"task not added: {type(exc).__name__}"
-        conn.execute("UPDATE approvals SET status = 'failed', result = ? WHERE id = ? "
-                     "AND status = 'pending'", (detail, approval_id))
+        changed = conn.execute("UPDATE approvals SET status = 'failed', result = ? WHERE id = ? "
+                               "AND status = 'pending'", (detail, approval_id)).rowcount
+        if changed != 1:
+            conn.rollback()
+            return False
         _event(conn, row, FAILED, detail=detail, now=now)
         conn.commit()
+        return True
     finally:
         conn.close()
 

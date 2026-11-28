@@ -564,6 +564,30 @@ def test_interrupted_task_insert_leaves_no_done_receipt(db, monkeypatch):
     assert "done" not in event_names(offer["id"])
 
 
+def test_a_late_failure_path_never_overwrites_a_done_offer(db):
+    offer = _offer_row()
+    assert approvals.choose(offer["id"], "Yes", now=T0)["status"] == "done"
+    row = approvals.get(offer["id"], T0)
+    assert approvals._mark_failed(row, offer["id"], RuntimeError("x"), T0) is False
+    after = approvals.get(offer["id"], T0)
+    assert after["status"] == "done" and after["result"] == "task added"
+    assert "failed" not in event_names(offer["id"])
+    conn = sqlite3.connect(database.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+
+
+def test_a_failure_after_another_tap_won_returns_the_real_state(db, monkeypatch):
+    offer = _offer_row()
+    real = database.add_task
+
+    def other_tap_wins(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(database, "add_task", other_tap_wins)
+    monkeypatch.setattr(approvals, "_mark_failed", lambda *a, **k: False)
+    assert approvals.choose(offer["id"], "Yes", now=T0)["status"] == "pending"
+    monkeypatch.setattr(database, "add_task", real)
+
+
 def test_a_commit_that_never_happened_leaves_the_offer_open_for_a_second_tap(db, monkeypatch):
     """A crash before the commit rolls back task, status and audit row alike."""
     offer = _offer_row()

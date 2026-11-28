@@ -76,7 +76,8 @@ def test_unreported_alert_after_ten_minutes_once(db, pushes):
     approvals.claim_approved(now=T0 + timedelta(minutes=1))
     assert W.check(now=T0 + timedelta(minutes=10)) == []
     (body,) = W.check(now=T0 + timedelta(minutes=11))
-    assert "never reported" in body and "Check Evallo" in body
+    assert body == ("No result has been recorded yet for Alex's session (Canceled) after 10 "
+                    "minutes. If you do not see a confirmation, check Evallo.")
     assert W.check(now=T0 + timedelta(minutes=40)) == [] and len(pushes) == 1
 
 
@@ -178,3 +179,52 @@ def test_an_answered_offer_is_not_retried(db, pushes):
     approvals.decide(offer["id"], False, now=T0 + timedelta(minutes=3))
     W.check(now=T0 + timedelta(minutes=10))
     assert pushes == []
+
+
+def _beat(at):
+    conn = sqlite3.connect(database.DB_PATH)
+    conn.execute("INSERT OR REPLACE INTO agent_heartbeats (source, at) VALUES ('mac', ?)",
+                 (at.isoformat(timespec="seconds"),))
+    conn.commit()
+    conn.close()
+
+
+def test_waiting_alert_says_only_the_fact_when_the_mac_checked_in(db, pushes):
+    tapped()
+    _beat(T0 + timedelta(minutes=5))
+    (body,) = W.check(now=T0 + timedelta(minutes=6))
+    assert body == ("Marking Alex's session Completed is still waiting for the Mac to pick it "
+                    "up. It expires at 6:00 PM.")
+    assert "not checking in" not in body
+
+
+def test_waiting_alert_keeps_the_not_checking_in_wording_when_the_heartbeat_is_old(db, pushes):
+    tapped()
+    _beat(T0 - timedelta(minutes=1))
+    (body,) = W.check(now=T0 + timedelta(minutes=6))
+    assert "The Mac is not checking in." in body
+
+
+def test_a_report_between_reservation_and_send_sends_nothing(db, monkeypatch, pushes):
+    aid = tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    real = W._reserve_followup_alert
+
+    def reserve_then_report(conn, approval_id, now):
+        due = real(conn, approval_id, now)
+        approvals.report(aid, True, "CANCEL", now=now)
+        return due
+    monkeypatch.setattr(W, "_reserve_followup_alert", reserve_then_report)
+    assert W.check(now=T0 + timedelta(minutes=12)) == []
+    assert not [p for p in pushes if p[0] == "Session status not confirmed"]
+    conn = sqlite3.connect(database.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM approval_events WHERE approval_id = ? "
+                        "AND event = 'unreported_alerted'", (aid,)).fetchone()[0] == 1
+
+
+def test_unreported_normal_case_sends_exactly_once(db, pushes):
+    tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    W.check(now=T0 + timedelta(minutes=12))
+    W.check(now=T0 + timedelta(minutes=13))
+    assert len(pushes) == 1

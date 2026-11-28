@@ -350,7 +350,7 @@ def check(now=None):
     return pushed
 
 
-def _followup_due(row, now):
+def _followup_due(row, now, conn):
     """(event, title, body) if this approval row needs a follow up alert now, else
     None. It looks only at the row, so it can be asked again on a fresh read."""
     if row["kind"] != "evallo_status" or row["status"] not in ("approved", "claimed"):
@@ -361,13 +361,21 @@ def _followup_due(row, now):
     if row["status"] == "approved":
         if expires <= now or now - datetime.fromisoformat(row["decided_at"]) < UNCLAIMED_AFTER:
             return None
-        return ("waiting_alerted", "Session status is waiting",
-                f"Marking {first}'s session {choice} is waiting. The Mac is not checking in. "
-                f"It expires at {expires.astimezone(TZ).strftime('%-I:%M %p')}.")
+        at = expires.astimezone(TZ).strftime('%-I:%M %p')
+        beat = last_heartbeat(conn)
+        if beat is not None and now - beat <= timedelta(minutes=5):
+            # The Mac is checking in, so say only what is observable.
+            body = (f"Marking {first}'s session {choice} is still waiting for the Mac "
+                    f"to pick it up. It expires at {at}.")
+        else:
+            body = (f"Marking {first}'s session {choice} is waiting. The Mac is not "
+                    f"checking in. It expires at {at}.")
+        return ("waiting_alerted", "Session status is waiting", body)
     if now - datetime.fromisoformat(row["claimed_at"]) < UNREPORTED_AFTER:
         return None
     return ("unreported_alerted", "Session status not confirmed",
-            f"The Mac took {first}'s session ({choice}) and never reported. Check Evallo.")
+            f"No result has been recorded yet for {first}'s session ({choice}) after 10 "
+            f"minutes. If you do not see a confirmation, check Evallo.")
 
 
 def _reserve_followup_alert(conn, approval_id, now):
@@ -378,7 +386,7 @@ def _reserve_followup_alert(conn, approval_id, now):
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-        due = _followup_due(row, now) if row else None
+        due = _followup_due(row, now, conn) if row else None
         if due is None or conn.execute(
                 "SELECT 1 FROM approval_events WHERE approval_id = ? AND event = ?",
                 (approval_id, due[0])).fetchone():
@@ -411,6 +419,11 @@ def _followup_alerts(conn, now):
         if due is None:
             continue
         event, title, body = due
+        # The event stays (once only), but a result recorded since the reservation
+        # means the alert would be wrong, so the push is skipped.
+        cur = conn.execute("SELECT status FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if event == "unreported_alerted" and (cur is None or cur["status"] != "claimed"):
+            continue
         _push(title, body, data={"approval_id": approval_id},
               collapse_id=f"followup-{approval_id}-{event}")
         out.append(body)
@@ -426,7 +439,7 @@ def _retry_offer_pushes(now):
         try:
             approvals.notify_new(offer, now)
         except Exception as exc:
-            print(f"watchdog: offer push failed ({type(exc).__name__}: {exc})", flush=True)
+            print(f"watchdog: offer push failed ({type(exc).__name__})", flush=True)
 
 
 def _alert_push(conn, alert_id):
