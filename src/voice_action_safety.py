@@ -104,11 +104,18 @@ FIRST_SENTENCE_CAP = 240
 def claims_action(text):
     """Whether the first sentence says a change was made. A question is not a
     claim, and neither is a claim word in a negated or "already" clause."""
+    # A claim opening always counts, even when the sentence ends in a question:
+    # "Removed laundry from your list, anything else?" is still a false claim.
+    if opens_with_claim(text):
+        return True
     sentence = _SENTENCE_END.split(_body(text), 1)[0]
     if not sentence or sentence.rstrip().endswith("?"):
         return False
-    if opens_with_claim(text) or _BARE_DONE.search(sentence) or _SET_CLAIM.search(sentence):
-        return True
+    for pattern in (_BARE_DONE, _SET_CLAIM):
+        for match in pattern.finditer(sentence):
+            clause = _CLAUSE_BREAK.split(sentence[:match.start()])[-1]
+            if not _NEGATED.search(clause):
+                return True
     for match in _PAST_CLAIMS.finditer(sentence):
         clause = _CLAUSE_BREAK.split(sentence[:match.start()])[-1]
         if not _NEGATED.search(clause):

@@ -78,14 +78,16 @@ _WET_CODES = {
 }
 
 
-def _geocode(location):
-    """Resolve a place name to (lat, lon, name), cached per process."""
-    if location in _GEOCODE_CACHE:
+def _geocode(location, near=None):
+    """Resolve a place name to (lat, lon, name). Cached per process when it is
+    resolved near the default city; a search near some other point is not
+    cached, because the same name resolves differently from there."""
+    if near is None and location in _GEOCODE_CACHE:
         return _GEOCODE_CACHE[location]
 
     r = requests.get(
         _GEOCODE_URL,
-        params={"q": location, "searchLocation": _NEAR},
+        params={"q": location, "searchLocation": _NEAR if near is None else f"{near[0]},{near[1]}"},
         headers={"Authorization": f"Bearer {apple_keys.maps_access_token()}"},
         timeout=10,
     )
@@ -96,7 +98,8 @@ def _geocode(location):
     top = rows[0]
     lines = top.get("formattedAddressLines") or [location]
     found = (top["coordinate"]["latitude"], top["coordinate"]["longitude"], lines[0])
-    _GEOCODE_CACHE[location] = found
+    if near is None:
+        _GEOCODE_CACHE[location] = found
     return found
 
 
@@ -215,8 +218,8 @@ def fetch_weather(location=None):
         f"Location is optional. When he does not name one, omit the parameter "
         f"and the place the app says he is now is used when it shared one, "
         f"else {DEFAULT_LOCATION}, where he lives during the school year. Never ask him which place he means, even though his memories "
-        f"mention more than one: an unqualified weather question always means "
-        f"{DEFAULT_LOCATION}, and asking spends a whole turn of his to learn "
+        f"mention more than one: for an unqualified weather question, omit "
+        f"location, and asking spends a whole turn of his to learn "
         f"something already known. "
         "Returns temperature and feels_like in Fahrenheit, a condition "
         "description, humidity as a percentage, wind_mph, and precip. "
@@ -234,7 +237,8 @@ def fetch_weather(location=None):
                 "description": "City name only, no state or country, since "
                                "the geocoder works best that way. Omit this "
                                "entirely unless he named a different city; "
-                               f"omitting it uses {DEFAULT_LOCATION}.",
+                               "omitting it uses the app's current location "
+                               f"when there is one, otherwise {DEFAULT_LOCATION}.",
             },
         },
         "required": [],
@@ -274,7 +278,9 @@ def distance_from_here(place):
         return {"error": "I do not know where he is right now."}
     if not apple_keys.configured():
         return {"error": "Distances are not set up: the Apple key is missing on the Pi."}
-    found = _geocode(place)
+    # Search near where he is (the coarse fix), so a generic place resolves to
+    # the nearest one and not the one near the default city.
+    found = _geocode(place, near=turn_location.coarse())
     if found is None:
         return {"error": f"Could not find place: {place}"}
     miles = turn_location.miles_between(here, (found[0], found[1]))

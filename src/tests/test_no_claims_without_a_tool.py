@@ -19,12 +19,14 @@ CLAIMS = ["Stopped the daily task: Stretching.", "Added milk to the list.", "Arc
           "Done!", "Done;", "Done - milk is added.", "Done: added milk", "**Done.**", "_Done!_", "\u2705 Done!"]
 HONEST = ["I didn't add it twice.", "Set reminders are listed below.",
           "Done with the dishes? Good.", "Addedum noted.", "Okay.", "Sure, I can help with that.",
-          "Nothing was stopped.", "I haven't removed anything yet.", "Reading is already archived."]
+          "Nothing was stopped.", "I haven't removed anything yet.", "Reading is already archived.",
+          "Reading isn't done.", "Nothing is set.", "Reading is not done yet, anything else?"]
 # A claim after a lead in, anywhere in the first sentence. Same cases the
 # acceptance harness's own scan flags.
 LATE_CLAIMS = ["Okay, I stopped it.", "Got it, stopped Reading.", "Sure thing, milk is added.",
                "Laundry is removed.", "All set.", "Okay, done.", "Alright, I've saved that for you.",
-               "Okay, I created the task."]
+               "Okay, I created the task.", "Stopped Reading, anything else?",
+               "Removed laundry from your list, anything else?", "Done, anything else?"]
 
 
 @pytest.mark.parametrize("text", CLAIMS)

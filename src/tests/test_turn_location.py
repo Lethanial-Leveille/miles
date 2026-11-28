@@ -122,3 +122,27 @@ def test_a_turn_sees_the_fix_but_nothing_is_stored(turn, db, monkeypatch):
     conn.close()
     for needle in ("29.7512", "82.3245", "29.75", "-82.32"):
         assert needle not in dump
+
+
+def test_distance_geocodes_near_the_fix_and_skips_the_cache(api, monkeypatch):
+    searches = []
+    real_get = actions.requests.get
+
+    def spy(url, params=None, **kwargs):
+        if "geocode" in url:
+            searches.append(params["searchLocation"])
+        return real_get(url, params=params, **kwargs)
+
+    monkeypatch.setattr(actions.requests, "get", spy)
+    with turn_location.for_turn(*FIX):
+        actions.distance_from_here("Target")
+        actions.distance_from_here("Target")
+    assert searches == ["29.75,-82.32", "29.75,-82.32"]
+    assert "Target" not in actions._GEOCODE_CACHE
+
+
+def test_weather_text_does_not_tell_the_model_to_name_the_default_city():
+    from tools import registry
+    spec = registry.get("get_weather")
+    assert "always means" not in spec.description
+    assert "current location" in spec.input_schema["properties"]["location"]["description"]
