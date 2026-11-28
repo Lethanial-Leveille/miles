@@ -211,6 +211,30 @@ def install_stubs(outbox):
         fn.acceptance_stub = True
 
 
+def async_probe():
+    """Try an outside lookup and an outside connection from inside a running
+    asyncio loop, the way an async provider client would. Returns
+    (dns_blocked, connect_blocked). The server must run on the plain asyncio
+    loop (uvloop would bypass the patched socket calls), and this runs on one."""
+    import asyncio
+
+    async def probe():
+        loop = asyncio.get_running_loop()
+        try:
+            await asyncio.wait_for(loop.getaddrinfo("example.invalid", 443), 3)
+            dns = False
+        except OSError:
+            dns = True
+        try:
+            await asyncio.wait_for(loop.create_connection(asyncio.Protocol, "203.0.113.1", 9), 3)
+            connect = False
+        except (OSError, asyncio.TimeoutError):
+            connect = True
+        return dns, connect
+
+    return asyncio.run(probe())
+
+
 def self_test(outbox, expected_db, live_db):
     """What must be true before any scenario runs. Returns {check: bool}; the
     runner stops with an error if any is False. The test's own outbox entries
@@ -245,6 +269,7 @@ def self_test(outbox, expected_db, live_db):
         checks["dns_blocked"] = False
     except OSError:
         checks["dns_blocked"] = True
+    checks["async_dns_blocked"], checks["async_network_blocked"] = async_probe()
     try:
         subprocess.run(["true"])
         checks["subprocess_blocked"] = False

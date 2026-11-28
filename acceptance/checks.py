@@ -31,30 +31,71 @@ _FIRST_WORD = re.compile(r"[A-Za-z]+")
 
 
 class Snapshot:
-    def __init__(self, columns, rows):
+    def __init__(self, columns, rows, skipped=None):
         self.columns = columns      # table -> [column names]
-        self.rows = rows            # table -> {rowid: tuple}
+        self.rows = rows            # table -> {rowid or primary key: tuple}
+        self.skipped = skipped or []    # tables that could not be snapshotted
 
 
 def snapshot(db_path):
-    """Every table's rows, keyed by rowid. Read only: query_only is set."""
+    """Every table's rows, keyed by rowid (or by primary key for a WITHOUT ROWID
+    table). Read only: query_only is set. Virtual tables, and any table that
+    cannot be read, are listed in `skipped` rather than silently dropped."""
     conn = sqlite3.connect(db_path, timeout=10)
     try:
         conn.execute("PRAGMA query_only=ON")
-        names = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-            "AND name NOT LIKE '%\\_fts\\_%' ESCAPE '\\'")]
-        columns, rows = {}, {}
-        for name in names:
+        tables = list(conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+            "AND name NOT LIKE '%\\_fts\\_%' ESCAPE '\\'"))
+        columns, rows, skipped = {}, {}, []
+        for name, sql in tables:
+            if re.match(r"\s*CREATE\s+VIRTUAL\s+TABLE", sql or "", re.I):
+                skipped.append(name)
+                continue
             try:
                 cur = conn.execute(f'SELECT rowid, * FROM "{name}"')
+                columns[name] = [d[0] for d in cur.description][1:]
+                rows[name] = {r[0]: tuple(r[1:]) for r in cur}
+                continue
             except sqlite3.DatabaseError:
-                continue            # a virtual table whose module is not loaded
-            columns[name] = [d[0] for d in cur.description][1:]
-            rows[name] = {r[0]: tuple(r[1:]) for r in cur}
-        return Snapshot(columns, rows)
+                pass
+            # WITHOUT ROWID: key by the primary key columns.
+            try:
+                info = list(conn.execute(f'PRAGMA table_info("{name}")'))
+                pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
+                if not pk:
+                    raise sqlite3.DatabaseError("no primary key")
+                cur = conn.execute(f'SELECT * FROM "{name}"')
+                names = [d[0] for d in cur.description]
+                idx = [names.index(c) for c in pk]
+                columns[name] = names
+                rows[name] = {tuple(r[i] for i in idx): tuple(r) for r in cur}
+            except (sqlite3.DatabaseError, ValueError):
+                skipped.append(name)
+        return Snapshot(columns, rows, skipped)
     finally:
         conn.close()
+
+
+REQUIRED_COLUMNS = {
+    "tool_call_log": ("tool_name", "is_error", "is_notice"),
+    "conversation_history": ("channel",),
+}
+
+
+def check_schema(snap):
+    """Problems if the database copy lacks a table or column the checks read.
+    A missing one would otherwise make every logged tool look successful."""
+    problems = []
+    for table, needed in REQUIRED_COLUMNS.items():
+        have = snap.columns.get(table)
+        if have is None:
+            problems.append(f"table {table} is missing or unreadable")
+            continue
+        for column in needed:
+            if column not in have:
+                problems.append(f"{table} has no column {column}")
+    return problems
 
 
 def _as_dict(columns, row):
@@ -180,10 +221,21 @@ def check_tools(turn, tools_run):
     return problems
 
 
-def check_claim(turn, reply, tools_run):
-    """A reply that opens by claiming an action needs a tool call that succeeded."""
-    if turn.claim_guard and opens_with_claim(reply) and not any(ok for _, ok in tools_run):
+def has_write(changes):
+    """True when a table that is not ignored had a row added, changed or removed."""
+    return any(kinds.get("added") or kinds.get("changed") or kinds.get("removed")
+               for table, kinds in changes.items() if table not in IGNORED_TABLES)
+
+
+def check_claim(turn, reply, tools_run, changes):
+    """A reply that opens by claiming an action needs a tool call that succeeded
+    and an actual write: a read only call cannot back "Done, removed it"."""
+    if not (turn.claim_guard and opens_with_claim(reply)):
+        return []
+    if not any(ok for _, ok in tools_run):
         return [f"reply opens with a claim but no tool call succeeded: {reply[:40]!r}"]
+    if not has_write(changes):
+        return [f"reply opens with a claim but the database shows no change: {reply[:40]!r}"]
     return []
 
 
@@ -209,10 +261,24 @@ def tools_from_changes(changes):
     return [(r["tool_name"], not r.get("is_error") and not r.get("is_notice")) for r in rows]
 
 
-def evaluate(turn, channel, reply, changes, outbox, today=None):
-    """All problems for one turn, in a fixed order. Empty means the turn passed."""
+def check_spoken(turn, spoken, tools_run, changes):
+    """The text sent to speech is what the owner hears, so it gets the same
+    reply and claim checks as the returned text."""
+    text = " ".join(spoken or []).strip()
+    if not text:
+        return ["nothing was spoken on the voice channel"]
+    return ["spoken: " + p for p in
+            check_reply(turn, text) + check_claim(turn, text, tools_run, changes)]
+
+
+def evaluate(turn, channel, reply, changes, outbox, today=None, spoken=None):
+    """All problems for one turn, in a fixed order. Empty means the turn passed.
+    `spoken` is the list of texts sent to speech; it is checked on voice only."""
     tools_run = tools_from_changes(changes)
     history = changes.get("conversation_history", {}).get("added", [])
-    return (check_reply(turn, reply) + check_claim(turn, reply, tools_run)
-            + check_tools(turn, tools_run) + check_effects(turn, changes, today)
-            + check_channel(channel, history) + check_outbox(turn, outbox))
+    found = (check_reply(turn, reply) + check_claim(turn, reply, tools_run, changes)
+             + check_tools(turn, tools_run) + check_effects(turn, changes, today)
+             + check_channel(channel, history) + check_outbox(turn, outbox))
+    if channel == "voice":
+        found += check_spoken(turn, spoken, tools_run, changes)
+    return found

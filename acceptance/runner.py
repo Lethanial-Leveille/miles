@@ -222,7 +222,8 @@ class Instance:
         self.ws = ws
         self.port = _free_port()
         ws.port = self.port
-        self.token = write_token_file(ws.dir / f"accept-{self.port}.token")
+        self.token_path = ws.dir / f"accept-{uuid.uuid4().hex}.token"
+        self.token = write_token_file(self.token_path)
         root = ws.dir
         home = root / "home"
         home.mkdir(exist_ok=True)
@@ -235,7 +236,7 @@ class Instance:
             "ACCEPT_ROOT": str(root / "code"),
             "ACCEPT_PORT": str(self.port),
             "ACCEPT_LIVE_DB": str(live_db),
-            "ACCEPT_TOKEN_FILE": str(root / f"accept-{self.port}.token"),
+            "ACCEPT_TOKEN_FILE": str(self.token_path),
             "ACCEPT_KEY_FILE": str(key_file),
             "MILES_DB_PATH": str(case_db),
         }
@@ -292,11 +293,16 @@ def play_case(case, ws, pristine, live_db, key_file):
     case_db = ws.dir / "case.db"
     shutil.copyfile(pristine, case_db)
     problems, last_reply, played = [], "", 0
+    instance = None
     try:
-        instance = Instance(ws, live_db, key_file, case_db)
+        # Reset and seed before the instance exists, so startup work never races it.
         prepare_database(case_db, case.scenario)
+        instance = Instance(ws, live_db, key_file, case_db)
         instance.drain()
         conversation = str(uuid.uuid4())
+        schema = checks.check_schema(checks.snapshot(case_db))
+        if schema:
+            raise HarnessError("the database copy does not fit the checks: " + "; ".join(schema))
         for number, turn in enumerate(case.scenario.turns, 1):
             before = checks.snapshot(case_db)
             try:
@@ -311,16 +317,18 @@ def play_case(case, ws, pristine, live_db, key_file):
                 problems.append((number, [f"the instance did not answer: {type(exc).__name__}"]))
                 break
             time.sleep(SETTLE_S)
-            outbox, _spoken = instance.drain()
+            outbox, spoken = instance.drain()
             changes = checks.diff(before, checks.snapshot(case_db))
             played += 1
             last_reply = reply
-            found = checks.evaluate(turn, case.channel, reply, changes, outbox)
+            found = checks.evaluate(turn, case.channel, reply, changes, outbox, spoken=spoken)
             if found:
                 problems.append((number, found))
                 break               # later turns depend on this one
     finally:
         ws.stop_instance()
+        if instance is not None:
+            instance.token_path.unlink(missing_ok=True)
         for suffix in ("", "-wal", "-shm"):
             Path(str(case_db) + suffix).unlink(missing_ok=True)
     return problems, last_reply, played
@@ -348,7 +356,7 @@ def run_case(case, ws, pristine, live_db, key_file):
 
 # ── the report ──
 
-def format_report(results, sha, scenario_file, elapsed):
+def format_report(results, sha, scenario_file, elapsed, skipped=()):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -371,6 +379,8 @@ def format_report(results, sha, scenario_file, elapsed):
                 notes.append(f"    turn {number}: {text}")
         if r.status == "FAIL" and r.last_reply:
             notes.append(f"    last reply: {r.last_reply[:160]!r}")
+    if skipped:
+        notes.append("not watched for stray writes (could not be snapshotted): " + ", ".join(skipped))
     if notes:
         lines += ["", *notes]
     lines += ["", "totals"]
@@ -440,13 +450,19 @@ def main(argv=None):
         results = []
         for case in chosen:
             results.append(run_case(case, ws, pristine, args.live_db, key_file))
-        print(format_report(results, sha, args.scenarios, time.monotonic() - started))
+        print(format_report(results, sha, args.scenarios, time.monotonic() - started,
+                            skipped=checks.snapshot(pristine).skipped))
         code = exit_code(results)
     except HarnessError as exc:
         print(f"harness error: {exc}", file=sys.stderr)
         code = 2
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
+        code = 2
+    except Exception as exc:
+        # Never exit 1 here: 1 means a scenario failed. The type only, not the
+        # message, in case it carries a value.
+        print(f"harness error: unexpected {type(exc).__name__}", file=sys.stderr)
         code = 2
     finally:
         if ws is not None:

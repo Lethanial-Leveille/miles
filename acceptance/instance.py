@@ -86,7 +86,10 @@ def main():
     server.app.include_router(router)
 
     import uvicorn
-    uvicorn.run(server.app, host="127.0.0.1", port=port, log_level="warning")
+    # The plain asyncio loop and h11, never uvloop or httptools: libuv does its
+    # own lookups and connects, which the socket guards cannot see.
+    uvicorn.run(server.app, host="127.0.0.1", port=port, log_level="warning",
+                loop="asyncio", http="h11")
 
 
 if __name__ == "__main__":

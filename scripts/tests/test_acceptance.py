@@ -94,13 +94,33 @@ class Claims(unittest.TestCase):
             with self.subTest(text):
                 self.assertFalse(checks.opens_with_claim(text))
 
-    def test_claim_needs_a_successful_tool_call(self):
+    def test_claim_needs_a_successful_tool_call_and_a_write(self):
         turn = scenarios.Turn(say="x")
-        self.assertTrue(checks.check_claim(turn, "Done.", []))
-        self.assertTrue(checks.check_claim(turn, "Done.", [("archive_task", False)]))
-        self.assertFalse(checks.check_claim(turn, "Done.", [("archive_task", True)]))
-        self.assertFalse(checks.check_claim(turn, "Which one?", []))
-        self.assertFalse(checks.check_claim(scenarios.Turn(say="x", claim_guard=False), "Done.", []))
+        wrote = {"tasks": {"added": [], "changed": [{"id": 1}], "removed": []}}
+        self.assertTrue(checks.check_claim(turn, "Done.", [], wrote))
+        self.assertTrue(checks.check_claim(turn, "Done.", [("archive_task", False)], wrote))
+        self.assertFalse(checks.check_claim(turn, "Done.", [("archive_task", True)], wrote))
+        self.assertFalse(checks.check_claim(turn, "Which one?", [], {}))
+        self.assertFalse(checks.check_claim(scenarios.Turn(say="x", claim_guard=False), "Done.", [], {}))
+
+    def test_read_only_tool_cannot_back_a_claim(self):
+        turn = scenarios.Turn(say="x")
+        for changes in ({}, {"tool_call_log": {"added": [{"tool_name": "list_tasks"}], "changed": [], "removed": []}}):
+            found = checks.check_claim(turn, "Done, removed laundry.", [("list_tasks", True)], changes)
+            self.assertEqual(len(found), 1)
+            self.assertIn("no change", found[0])
+
+    def test_voice_checks_the_spoken_text(self):
+        turn = scenarios.Turn(say="x")
+        self.assertTrue(checks.check_spoken(turn, [], [], {}))
+        self.assertTrue(checks.check_spoken(turn, ["Done, I stopped it."], [("list_tasks", True)], {}))
+        wrote = {"tasks": {"added": [], "changed": [{"id": 1}], "removed": []}}
+        self.assertEqual(checks.check_spoken(turn, ["Stopped it."], [("archive_task", True)], wrote), [])
+        # Only the voice channel looks at what was spoken.
+        text_found = checks.evaluate(turn, "text", "Which one?", {}, [], spoken=[])
+        self.assertFalse(any("spoken" in p for p in text_found))
+        voice_found = checks.evaluate(turn, "voice", "Which one?", {}, [], spoken=[])
+        self.assertTrue(any("nothing was spoken" in p for p in voice_found))
 
 
 def make_db(path):
@@ -196,6 +216,35 @@ class Effects(unittest.TestCase):
         self.assertTrue(checks.check_channel("voice", rows))
         self.assertTrue(checks.check_channel("text", [{"channel": None}]))
         self.assertTrue(checks.check_channel("text", []))
+
+    def test_without_rowid_tables_are_snapshotted_and_virtual_ones_listed(self):
+        conn = sqlite3.connect(self.db)
+        conn.executescript("CREATE TABLE links (a TEXT, b TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID;"
+                           "CREATE VIRTUAL TABLE notes_fts USING fts5(body);"
+                           "CREATE VIRTUAL TABLE search_idx USING fts5(body);")
+        conn.commit()
+        conn.close()
+        before = checks.snapshot(self.db)
+        self.assertIn("links", before.rows)
+        self.assertIn("search_idx", before.skipped)
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO links VALUES ('x', 'y')")
+        conn.commit()
+        conn.close()
+        changes = checks.diff(before, checks.snapshot(self.db))
+        self.assertEqual(len(changes["links"]["added"]), 1)
+        self.assertIn("unexpected added in links", checks.check_effects(self.turn(), changes)[0])
+
+    def test_schema_check_names_missing_columns(self):
+        self.assertEqual(checks.check_schema(self.before), [])
+        conn = sqlite3.connect(self.db)
+        conn.executescript("DROP TABLE tool_call_log;"
+                           "CREATE TABLE tool_call_log (id INTEGER PRIMARY KEY, tool_name TEXT);")
+        conn.commit()
+        conn.close()
+        problems = checks.check_schema(checks.snapshot(self.db))
+        self.assertEqual(sorted(problems), ["tool_call_log has no column is_error",
+                                            "tool_call_log has no column is_notice"])
 
     def test_outbox_and_tools(self):
         self.assertTrue(checks.check_outbox(self.turn(), [{"kind": "push"}]))
@@ -384,6 +433,15 @@ class Isolation(unittest.TestCase):
         """)
         self.assertEqual(out, "([{'kind': 'push', 'detail': 'reminder'}], ['hello']) ([], [])")
 
+    def test_async_clients_are_blocked_too(self):
+        out = self.child("""
+            from acceptance import guards
+            box = guards.Outbox()
+            guards.install_network_guard(box)
+            print(guards.async_probe())
+        """)
+        self.assertEqual(out, "(True, True)")
+
     def test_instance_refuses_to_start_on_the_live_database(self):
         d = Path(tempfile.mkdtemp())
         (d / "tok").write_text("t")
@@ -407,6 +465,22 @@ class Cli(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("water-the-cactus/voice", done.stdout)
         self.assertNotIn("water-the-cactus/text", done.stdout)
+
+    def test_unexpected_exception_exits_2_not_1(self):
+        saved = runner.resolve_commit
+        runner.resolve_commit = lambda *a: (_ for _ in ()).throw(FileExistsError("boom"))
+        try:
+            self.assertEqual(runner.main(["--commit", "HEAD"]), 2)
+        finally:
+            runner.resolve_commit = saved
+
+    def test_token_files_do_not_collide_on_a_reused_port(self):
+        d = Path(tempfile.mkdtemp())
+        first = d / "accept-a.token"
+        runner.write_token_file(first)
+        with self.assertRaises(FileExistsError):
+            runner.write_token_file(first)
+        self.assertNotEqual(runner.write_token_file(d / "accept-b.token"), "")
 
     def test_missing_commit_and_bad_file_exit_2(self):
         self.assertEqual(self.run_cli().returncode, 2)
