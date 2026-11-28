@@ -33,7 +33,7 @@ class Loader(unittest.TestCase):
         return scenarios.load(write(self.dir, text))
 
     def test_shipped_file_loads_and_covers_both_channels(self):
-        loaded = scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+        loaded = scenarios.load_all(scenarios.default_files())
         self.assertGreaterEqual(len(loaded), 15)
         cases = scenarios.cases(loaded)
         self.assertEqual({c.channel for c in cases}, {"text", "voice"})
@@ -76,7 +76,7 @@ class Loader(unittest.TestCase):
                       '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"')
 
     def test_channel_and_only_filters(self):
-        loaded = scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+        loaded = scenarios.load_all(scenarios.default_files())
         voice = scenarios.cases(loaded, "voice", {"water-the-cactus"})
         self.assertEqual([c.name for c in voice], ["water-the-cactus/voice"])
 
@@ -869,7 +869,7 @@ class KnownLimit(unittest.TestCase):
         self.assertEqual(runner.exit_code([], stopped="canary"), 2)
 
     def test_the_flag_on_the_real_scenarios(self):
-        loaded = {s.id: s.known_limit for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+        loaded = {s.id: s.known_limit for s in scenarios.load_all(scenarios.default_files())}
         for sid in ("cancel-that-then-stretching", "cancel-that-then-yeah-stretching",
                     "cancel-that-then-the-second-one", "cancel-that-then-both"):
             self.assertTrue(loaded[sid], sid)
@@ -966,7 +966,7 @@ class KnownFalseClaim(unittest.TestCase):
         with self.assertRaises(scenarios.ScenarioError):
             scenarios.load(write(d, body % "3", "c.toml"))
         real = {s.id: [t.known_false_claim for t in s.turns]
-                for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+                for s in scenarios.load_all(scenarios.default_files())}
         for sid in ("cancel-that-then-stretching", "cancel-that-then-yeah-stretching",
                     "cancel-that-then-the-second-one", "cancel-that-then-both"):
             self.assertTrue(real[sid][0], sid)
@@ -1029,7 +1029,7 @@ class ReadOnlyAndSpeed(unittest.TestCase):
         self.assertIn("over the 4s limit", text)
 
     def test_the_two_real_scenarios(self):
-        loaded = {s.id: s for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+        loaded = {s.id: s for s in scenarios.load_all(scenarios.default_files())}
         after = loaded["list-today-after-an-earlier-cancel"]
         history = [row["row"] for row in after.seed if row["table"] == "conversation_history"]
         self.assertEqual([r["content"] for r in history][::2],
@@ -1062,7 +1062,7 @@ class ReadOnlyAndSpeed(unittest.TestCase):
         """)
         conn.commit()
         conn.close()
-        [after] = [s for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+        [after] = [s for s in scenarios.load_all(scenarios.default_files())
                    if s.id == "list-today-after-an-earlier-cancel"]
         runner.prepare_database(path, after)
         rows = sqlite3.connect(path).execute(
@@ -1070,6 +1070,57 @@ class ReadOnlyAndSpeed(unittest.TestCase):
         self.assertEqual([r[0] for r in rows], ["user", "assistant"] * 3)
         self.assertTrue(all(r[2:] == ("app", "voice", 1) for r in rows))
         self.assertEqual(sqlite3.connect(path).execute("SELECT count(*) FROM tasks").fetchone(), (3,))
+
+
+class ScenarioFiles(unittest.TestCase):
+    """The core set, the smoke option and running several files at once."""
+
+    def test_the_core_set_is_small_and_in_its_own_file(self):
+        core = scenarios.load(scenarios.CORE_FILE)
+        self.assertTrue(5 <= len(core) <= 7, [s.id for s in core])
+        self.assertEqual([s.id for s in core][0], "reading-every-day-twice")
+        self.assertTrue(all(s.known_limit == "" for s in core), "a known gap is not a regression guard")
+        self.assertEqual(set(scenarios.CHANNELS), {c for s in core for c in s.channels})
+
+    def test_every_scenario_id_is_in_one_file_and_the_default_is_all_of_them_core_first(self):
+        files = scenarios.default_files()
+        self.assertEqual(files[0], scenarios.CORE_FILE)
+        self.assertEqual({f.name for f in files}, {"core.toml", "tasks.toml", "claims.toml"})
+        ids = [s.id for s in scenarios.load_all(files)]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_an_id_in_two_files_is_refused(self):
+        d = Path(tempfile.mkdtemp())
+        body = '[[scenario]]\nid = "a"\n[[scenario.turn]]\nsay = "x"\n'
+        first, second = write(d, body, "one.toml"), write(d, body, "two.toml")
+        with self.assertRaises(scenarios.ScenarioError) as raised:
+            scenarios.load_all([first, second])
+        self.assertIn("also in one.toml", str(raised.exception))
+
+    def test_smoke_runs_the_core_file_only_and_cannot_be_mixed(self):
+        done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--smoke", "--check"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        names = {line.split("/")[0].split("  ")[0] for line in done.stdout.splitlines() if "(" in line}
+        self.assertEqual(names, {s.id for s in scenarios.load(scenarios.CORE_FILE)})
+        mixed = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--smoke", "--check",
+                                "--scenarios", str(REPO / "acceptance" / "scenarios" / "tasks.toml")],
+                               capture_output=True, text=True)
+        self.assertEqual(mixed.returncode, 2)
+
+    def test_a_feature_file_plus_core_runs_both(self):
+        done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--check",
+                               "--scenarios", str(REPO / "acceptance" / "scenarios" / "claims.toml"),
+                               "--scenarios", str(scenarios.CORE_FILE)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("lead-in-claim-bare-statement/text", done.stdout)
+        self.assertIn("reading-every-day-twice/voice", done.stdout)
+        self.assertNotIn("water-the-cactus", done.stdout)
+
+    def test_the_report_names_every_file_that_ran(self):
+        case = scenarios.Case(scenarios.Scenario("water", ["text"], "", [], [], []), "text")
+        report = runner.format_report([runner.CaseResult(case, "PASS")], "a" * 40, "claims.toml + core.toml", 1)
+        self.assertIn("claims.toml + core.toml", report)
 
 
 if __name__ == "__main__":

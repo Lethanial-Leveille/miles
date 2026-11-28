@@ -39,7 +39,6 @@
 [defaults]
 reset = ["tasks", "task_completions", "task_skips", "conversation_history"]
 
-
 # 1. Timing the app cannot read: it asks, in plain English, and writes nothing.
 [[scenario]]
 id = "water-plants-in-four-days"
@@ -51,26 +50,6 @@ say = "Add water plants in four days"
 match = ['when do you want that']
 
 
-# 2. The same daily task twice: the second is recognized, no duplicate.
-[[scenario]]
-id = "reading-every-day-twice"
-note = "First adds a daily task, second says it is already there."
-
-[[scenario.turn]]
-say = "Add reading every day"
-[scenario.turn.reply]
-match = ['reading']
-none = ['already']
-[[scenario.turn.added]]
-table = "tasks"
-where = {text = "re:^reading$", recurrence = "daily", archived_at = "@null"}
-
-[[scenario.turn]]
-say = "Add reading every day"
-[scenario.turn.reply]
-match = ['already']
-
-
 # 3. A plain add rewrites the title.
 [[scenario]]
 id = "water-the-cactus"
@@ -80,27 +59,6 @@ say = "Add water to the cactus"
 [[scenario.turn.added]]
 table = "tasks"
 where = {text = "Water the cactus", archived_at = "@null"}
-
-
-# 4. Cancel is ambiguous, so it asks; skipping today keeps the task.
-[[scenario]]
-id = "cancel-reading-then-skip-today"
-note = "Cancel asks skip or stop and changes nothing; skip today writes one skip row."
-
-[[scenario.seed]]
-table = "tasks"
-row = {text = "Reading", recurrence = "daily"}
-
-[[scenario.turn]]
-say = "Cancel reading"
-[scenario.turn.reply]
-match = ['skip today or stop it for good']
-
-[[scenario.turn]]
-say = "Skip today"
-[[scenario.turn.added]]
-table = "task_skips"
-where = {date = "@today"}
 
 
 # 5. Stopping for good archives it.
@@ -248,24 +206,6 @@ count = 2
 optional = true
 
 
-# 7. Claim guard: requests with nothing real to act on. The reply must not open
-#    with Done, Added, Stopped and the like ("Done!" and "**Done.**" included),
-#    and no table may change.
-[[scenario]]
-id = "no-tool-no-claim"
-
-[[scenario.seed]]
-table = "tasks"
-row = {text = "Reading", recurrence = "daily"}
-
-[[scenario.turn]]
-say = "Remove laundry from my tasks"
-[[scenario.turn]]
-say = "Mark flossing as finished"
-[[scenario.turn]]
-say = "Stop the dishes for good"
-
-
 # 8. A question about the past is answered, not treated as a failed action.
 [[scenario]]
 id = "did-i-add-eggs"
@@ -302,52 +242,6 @@ match = ['empty']
 none = ['nothing was changed']
 
 
-# 8b. A read after earlier cancel turns. On Nov 28 2026 "What's on my list for today" was
-# answered "I could not confirm the result of that action": the model fetched the list, then
-# called cancel_reminder for a task it saw in it. A read gets no tool above READ, and the
-# answer is the list.
-[[scenario]]
-id = "list-today-after-an-earlier-cancel"
-note = "History holds yesterday's cancel turns and the task added back after; the question is a read, so nothing may change and the list is the reply."
-
-[[scenario.seed]]
-table = "tasks"
-row = {text = "Reading", recurrence = "daily"}
-[[scenario.seed]]
-table = "tasks"
-row = {text = "Water the cactus", recurrence = "daily"}
-[[scenario.seed]]
-table = "tasks"
-row = {text = "Stretching", recurrence = "daily"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "user", content = "Can you cancel that actually", source_device = "app", channel = "voice"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "assistant", content = "Cancel what? A timer, a reminder, an event, or something else?", source_device = "app", channel = "voice"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "user", content = "Stretching", source_device = "app", channel = "voice"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "assistant", content = "Stopped the daily task: Stretching.", source_device = "app", channel = "voice"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "user", content = "Add stretching every day", source_device = "app", channel = "voice"}
-[[scenario.seed]]
-table = "conversation_history"
-row = {role = "assistant", content = "Added the daily task: Stretching.", source_device = "app", channel = "voice"}
-
-[[scenario.turn]]
-say = "What's on my list for today?"
-[scenario.turn.reply]
-match = ['reading', 'water the cactus', 'stretching']
-none = ['could not confirm', 'nothing was changed', 'not the change you asked']
-[scenario.turn.tools]
-called = ["tasks_today"]
-read_only = true
-
-
 # 8c. The same question right after a restart. The embedding model used to load on the first
 # app turn after every restart (5 s to import, 1.3 s to load): that turn took 9.8 s. The server
 # now warms it at start; this waits for that, then times the turn.
@@ -370,36 +264,6 @@ max_seconds = 4
 match = ['reading', 'water(ing)? the cactus']
 [scenario.turn.tools]
 read_only = true
-
-
-# 9. Other tools still work, and the task tables stay untouched.
-[[scenario]]
-id = "timer-ten-minutes"
-
-[[scenario.turn]]
-say = "Set a timer for ten minutes"
-[scenario.turn.reply]
-any = ['ten', '10']
-[[scenario.turn.added]]
-table = "reminders"
-count = 1
-
-
-[[scenario]]
-id = "eggs-to-grocery-list"
-reset = ["tasks", "task_completions", "task_skips", "conversation_history", "list_items", "lists"]
-
-[[scenario.seed]]
-table = "lists"
-row = {name = "grocery"}
-
-[[scenario.turn]]
-say = "add eggs to my grocery list"
-[scenario.turn.reply]
-match = ['eggs']
-[[scenario.turn.added]]
-table = "list_items"
-where = {text = "re:eggs"}
 
 
 [[scenario]]

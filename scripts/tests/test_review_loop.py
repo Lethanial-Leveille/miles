@@ -98,6 +98,38 @@ else:
         self.assertFalse((self.d / "seen").exists())  # codex was never called
         self.assertIn("fresh Opus session", r.stdout)
 
+    def test_medium_skips_the_verification_round_unless_a_blocker_was_fixed(self):
+        should = {"findings": [{"id": "F1", "rating": "Should fix", "obvious_fix": True, "file": "a.py", "line": 1,
+                                "summary": "name it better"}]}
+        r, _ = self.run_loop(should, {"results": [{"id": "F1", "status": "unresolved"}], "introduced": []},
+                             args=("--tier", "medium"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = [json.loads(x) for x in (self.d / "claude_calls.jsonl").read_text().splitlines()]
+        self.assertEqual(len([c for c in calls if "opus" in c["argv"]]), 1)       # round one only
+        self.assertEqual(len([c for c in calls if "sonnet" in c["argv"]]), 1)     # the fix still ran
+        self.assertIn("verification round skipped: Medium tier and no Blocker", r.stdout)
+        self.assertIn("name it better", r.stdout.split("## Fixed")[1].split("## Deferred")[0])
+        blocker = {"findings": [{"id": "F1", "rating": "Blocker", "harm": "data_loss", "file": "a.py", "line": 1,
+                                 "summary": "loses rows"}]}
+        r, _ = self.run_loop(blocker, {"results": [{"id": "F1", "status": "resolved"}], "introduced": []},
+                             args=("--tier", "medium"))
+        calls = [json.loads(x) for x in (self.d / "claude_calls.jsonl").read_text().splitlines()]
+        self.assertEqual(len([c for c in calls if "opus" in c["argv"]]), 2)       # the Blocker is verified
+        self.assertNotIn("verification round skipped", r.stdout)
+
+    def test_large_always_verifies_and_an_explicit_reviewer_without_a_tier_does_too(self):
+        should = {"findings": [{"id": "F1", "rating": "Should fix", "obvious_fix": True, "file": "a.py", "line": 1,
+                                "summary": "name it better"}]}
+        r, _ = self.run_loop(should, {"results": [{"id": "F1", "status": "resolved"}], "introduced": []},
+                             args=("--tier", "large"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("verification round skipped", r.stdout)
+        r, _ = self.run_loop(should, {"results": [{"id": "F1", "status": "resolved"}], "introduced": []},
+                             args=("--reviewer", "claude"))
+        self.assertNotIn("verification round skipped", r.stdout)
+        calls = [json.loads(x) for x in (self.d / "claude_calls.jsonl").read_text().splitlines()]
+        self.assertEqual(len([c for c in calls if "opus" in c["argv"]]), 2)
+
     def test_tier_picks_the_reviewer_and_missing_choice_stops(self):
         f1 = {"findings": []}
         r, _ = self.run_loop(f1, {"results": [], "introduced": []}, args=("--tier", "medium"))

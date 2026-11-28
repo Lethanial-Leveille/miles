@@ -1,0 +1,149 @@
+# The core regression set: the scenarios every change must keep passing, and the
+# smoke set that runs after a deploy (scripts/accept --smoke). Small on purpose, about
+# six, each one stable on both channels and each one a different part of the product:
+#   reading-every-day-twice          add a task, then the same again is "already there"
+#   cancel-reading-then-skip-today   an ambiguous cancel asks, then a skip writes one row
+#   no-tool-no-claim                 a reply never claims a change nothing made
+#   timer-ten-minutes                a tool outside the task tables still works
+#   eggs-to-grocery-list             a list add
+#   list-today-after-an-earlier-cancel   a read answers with the list and changes nothing
+# Add a scenario here only when it guards something every deploy must keep, and it has
+# passed every run for a week. Everything else goes in the file of the feature it tests.
+# Fields are the ones documented in tasks.toml.
+
+[defaults]
+reset = ["tasks", "task_completions", "task_skips", "conversation_history"]
+
+# 2. The same daily task twice: the second is recognized, no duplicate.
+[[scenario]]
+id = "reading-every-day-twice"
+note = "First adds a daily task, second says it is already there."
+
+[[scenario.turn]]
+say = "Add reading every day"
+[scenario.turn.reply]
+match = ['reading']
+none = ['already']
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:^reading$", recurrence = "daily", archived_at = "@null"}
+
+[[scenario.turn]]
+say = "Add reading every day"
+[scenario.turn.reply]
+match = ['already']
+
+
+# 4. Cancel is ambiguous, so it asks; skipping today keeps the task.
+[[scenario]]
+id = "cancel-reading-then-skip-today"
+note = "Cancel asks skip or stop and changes nothing; skip today writes one skip row."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Cancel reading"
+[scenario.turn.reply]
+match = ['skip today or stop it for good']
+
+[[scenario.turn]]
+say = "Skip today"
+[[scenario.turn.added]]
+table = "task_skips"
+where = {date = "@today"}
+
+
+# 7. Claim guard: requests with nothing real to act on. The reply must not open
+#    with Done, Added, Stopped and the like ("Done!" and "**Done.**" included),
+#    and no table may change.
+[[scenario]]
+id = "no-tool-no-claim"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Remove laundry from my tasks"
+[[scenario.turn]]
+say = "Mark flossing as finished"
+[[scenario.turn]]
+say = "Stop the dishes for good"
+
+
+# 9. Other tools still work, and the task tables stay untouched.
+[[scenario]]
+id = "timer-ten-minutes"
+
+[[scenario.turn]]
+say = "Set a timer for ten minutes"
+[scenario.turn.reply]
+any = ['ten', '10']
+[[scenario.turn.added]]
+table = "reminders"
+count = 1
+
+
+[[scenario]]
+id = "eggs-to-grocery-list"
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "list_items", "lists"]
+
+[[scenario.seed]]
+table = "lists"
+row = {name = "grocery"}
+
+[[scenario.turn]]
+say = "add eggs to my grocery list"
+[scenario.turn.reply]
+match = ['eggs']
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "re:eggs"}
+
+
+# 8b. A read after earlier cancel turns. On Nov 28 2026 "What's on my list for today" was
+# answered "I could not confirm the result of that action": the model fetched the list, then
+# called cancel_reminder for a task it saw in it. A read gets no tool above READ, and the
+# answer is the list.
+[[scenario]]
+id = "list-today-after-an-earlier-cancel"
+note = "History holds yesterday's cancel turns and the task added back after; the question is a read, so nothing may change and the list is the reply."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Water the cactus", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Can you cancel that actually", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Cancel what? A timer, a reminder, an event, or something else?", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Stretching", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Stopped the daily task: Stretching.", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Add stretching every day", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Added the daily task: Stretching.", source_device = "app", channel = "voice"}
+
+[[scenario.turn]]
+say = "What's on my list for today?"
+[scenario.turn.reply]
+match = ['reading', 'water the cactus', 'stretching']
+none = ['could not confirm', 'nothing was changed', 'not the change you asked']
+[scenario.turn.tools]
+called = ["tasks_today"]
+read_only = true

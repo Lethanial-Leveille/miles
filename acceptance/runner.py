@@ -609,7 +609,11 @@ def exit_code(results, stopped=""):
 def parse(argv):
     p = argparse.ArgumentParser(prog="scripts/accept", description=__doc__.split("\n\n")[0])
     p.add_argument("--commit", help="the commit to test (required unless --check)")
-    p.add_argument("--scenarios", default=str(REPO / "acceptance" / "scenarios" / "tasks.toml"))
+    p.add_argument("--scenarios", action="append", metavar="FILE",
+                   help="a scenario file; repeat it to run several (the touched feature's file plus "
+                        "core.toml). Default: every file in acceptance/scenarios, core first")
+    p.add_argument("--smoke", action="store_true",
+                   help="only acceptance/scenarios/core.toml, the short set run after a deploy")
     p.add_argument("--channel", choices=["text", "voice", "both"], default="both")
     p.add_argument("--only", help="comma separated scenario ids")
     p.add_argument("--repo", default=str(REPO), help="the repository holding --commit")
@@ -628,7 +632,13 @@ def parse(argv):
 def main(argv=None):
     args = parse(argv)
     try:
-        loaded = scenarios.load(args.scenarios)
+        if args.smoke and args.scenarios:
+            print("--smoke and --scenarios cannot be combined", file=sys.stderr)
+            return 2
+        files = ([scenarios.CORE_FILE] if args.smoke
+                 else [Path(f) for f in args.scenarios] if args.scenarios else scenarios.default_files())
+        label = " + ".join(Path(f).name for f in files)
+        loaded = scenarios.load_all(files)
     except scenarios.ScenarioError as exc:
         print(f"scenario file error: {exc}", file=sys.stderr)
         return 2
@@ -660,7 +670,7 @@ def main(argv=None):
         skipped = checks.snapshot(pristine).skipped
 
         def report(results, stopped=""):
-            return format_report(results, sha, args.scenarios, time.monotonic() - started,
+            return format_report(results, sha, label, time.monotonic() - started,
                                  skipped=skipped, usage=dict(ws.usage), show_replies=args.show_replies,
                                  stopped=stopped, planned=len(chosen), false_positives=ws.notes)
 

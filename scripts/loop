@@ -235,7 +235,8 @@ def main(argv=None):
     if a.dry_run:
         who = "a fresh Opus session (read only)" if reviewer == "claude" else "Codex (astra-high, read only)"
         print(f"Would review {branch} against {a.base} with {who},\n"
-              f"fix with Claude (sonnet), test with `{tests}`, verify with Codex, then report.")
+              f"fix with Claude (sonnet), test with `{tests}`, verify with the same reviewer "
+              f"(skipped for Medium unless a Blocker was found), then report.")
         return 0
 
     if reviewer == "codex":
@@ -280,7 +281,14 @@ def main(argv=None):
             return 5
         # Round 2: verify only the fixes, then stop.
         (scratch / "fixes.patch").write_text(git("diff", f"{before}..HEAD", cwd=root) + "\n")
-        r2 = review(reviewer, bins, scratch, VERIFY_PROMPT, "round2.json")
+        # The tiers: Large always has its verification round; Medium has one only when a
+        # Blocker was fixed (AGENTS.md, Tiers). A Medium change with no Blocker keeps its
+        # fixes on the strength of the tests that just passed.
+        if a.tier == "medium" and not any(f["rating"] == "Blocker" for f in fix):
+            built.append("verification round skipped: Medium tier and no Blocker was found")
+            r2 = {"results": [{"id": f["id"], "status": "resolved"} for f in fix], "introduced": []}
+        else:
+            r2 = review(reviewer, bins, scratch, VERIFY_PROMPT, "round2.json")
         status = {x.get("id"): x.get("status") for x in r2.get("results", [])}
         introduced = [normalize(f) for f in r2.get("introduced", [])]
         leftovers = []

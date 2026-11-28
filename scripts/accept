@@ -2,13 +2,17 @@
 """Real model scenario run, before and after a deploy.
 
     scripts/accept --check                      validate scenarios, start nothing
-    scripts/accept --commit <sha>               run every scenario on both channels
+    scripts/accept --commit <sha>               every scenario file, both channels
+    scripts/accept --commit <sha> --scenarios acceptance/scenarios/tasks.toml \\
+                                  --scenarios acceptance/scenarios/core.toml
+                                                the touched feature's file plus the core set
+    scripts/accept --commit <sha> --smoke       the core set only, the short run after a deploy
 
 Starts a throwaway second instance of the commit on 127.0.0.1 against a fresh
 copy of the live database, plays scripted turns through the text path and the
 voice path (speech output stubbed), reports pass or fail per scenario and
 channel, then deletes the copy and stops the instance. See acceptance/runner.py
-and acceptance/scenarios/tasks.toml. Runs as the normal user, no sudo.
+and acceptance/scenarios/*.toml. Runs as the normal user, no sudo.
 """
 import sys
 from pathlib import Path

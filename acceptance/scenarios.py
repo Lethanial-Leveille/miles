@@ -11,7 +11,9 @@ call) and a harness ERROR still count.
 
 A file holds [defaults] and any number of [[scenario]] tables. A scenario has
 one or more [[scenario.turn]] tables, played in order in the same conversation.
-See acceptance/scenarios/tasks.toml for every field in use.
+See acceptance/scenarios/tasks.toml for every field in use. A run takes one or more files
+(the file of the touched feature plus core.toml, or all of them for a Large deploy);
+core.toml is also the smoke set.
 """
 import re
 import tomllib
@@ -194,6 +196,28 @@ def load(path):
     if not scenarios:
         raise ScenarioError(f"{path}: no scenarios")
     return scenarios
+
+
+SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
+CORE_FILE = SCENARIO_DIR / "core.toml"
+
+
+def default_files():
+    """Every scenario file, the core set first so the first case of a run, the canary, is
+    a cheap stable one."""
+    return [CORE_FILE] + sorted(p for p in SCENARIO_DIR.glob("*.toml") if p != CORE_FILE)
+
+
+def load_all(paths):
+    """Several files as one list, in the order given. A scenario id lives in one file only."""
+    loaded, where = [], {}
+    for path in paths:
+        for scenario in load(path):
+            if scenario.id in where:
+                raise ScenarioError(f"{path}: id {scenario.id} is also in {where[scenario.id]}")
+            where[scenario.id] = Path(path).name
+            loaded.append(scenario)
+    return loaded
 
 
 def cases(scenarios, channel="both", only=None):

@@ -12,18 +12,18 @@ Pick the highest tier that applies and reassess if the scope changes.
 
 | Tier | When it applies | What to do |
 |---|---|---|
-| Small | A UI fix or a clear bug | Add a test. Review your own change. Run the loop only if the change touches shared behavior. |
-| Medium | A new tool, screen or job | Write a five line plan. Get one review (Claude by default). |
-| Large | Migrations, texting people, changing Evallo, money, auth or secrets | Write a short contract and get Lethanial's approval. Get a Codex review and one focused verification. |
+| Small | A UI fix or a clear bug | Add a test. Run the tests and the harness scenarios of the touched feature. Review your own change: no reviewer and no loop. |
+| Medium | A new tool, screen or job | Write a five line plan. Run the tests, get one review round (Claude by default), then the harness. A verification round only if a Blocker came up. |
+| Large | Migrations, texting people, changing Evallo, money, auth or secrets | Write a short contract and get Lethanial's approval, after a read only probe of real data where an outside system is involved. Get a review and its verification round (Codex by default), then the full harness. |
 
 ## The loop
 
 1. Build with tests.
 2. The reviewer rates each finding Blocker, Should fix or Note.
 3. Fix every Blocker and every Should fix that has one obvious answer.
-4. The same reviewer verifies only those fixes. Then stop.
+4. The same reviewer verifies only those fixes. Then stop. Large always has this round. Medium has it only when a Blocker came up, and `scripts/loop` skips it otherwise and says so in its report. Small does not use the loop.
 
-Run it with `scripts/loop --tier small|medium|large` (see `scripts/loop --help`). It does steps 2 to 4 and prints the final report.
+Run it with `scripts/loop --tier medium|large` (see `scripts/loop --help`). It does steps 2 to 4 and prints the final report.
 
 - Two review rounds at most. Anything still open goes in [docs/KNOWN_LIMITS.md](docs/KNOWN_LIMITS.md), unless it is a Blocker.
 - **Reviewer.** `--reviewer claude` is a fresh Opus session that did not write the code: a new headless session with read only tools, started in a scratch copy. `--reviewer codex` is Codex on Astra High, read only. Without `--reviewer`, the tier picks: Claude for Small and Medium, Codex for Large. With neither flag the loop stops and asks. Opus is approved without asking for Large tier builds, for planning and contracts, and as the reviewer. Small and Medium builds stay on Sonnet. Any other Opus use still needs his approval.
@@ -69,9 +69,21 @@ Otherwise decide, record the reason and keep going.
 
 ## Real model scenario run, before and after every deploy
 
-Every deploy plan includes an automated run of the real model scenarios, once before the deploy (on the new code) and once after it (on the deployed code). The agent runs it, not the owner. It starts a temporary second instance of the code on the Pi against a fresh copy of the live database, sends the scenario list through the text path and through the voice path (the text is injected where speech recognition hands off, with ElevenLabs stubbed, so it uses Claude but not speech output), and reports pass or fail per scenario and per channel. A reply that claims a change the database does not show is a failure. Then it deletes the copy and stops the instance. The live database, the live services and the live checkout are never touched.
+Every deploy plan includes an automated run of the real model scenarios, once before the deploy (on the new code) and once after it (on the deployed code, a short smoke set). The agent runs it, not the owner. It starts a temporary second instance of the code on the Pi against a fresh copy of the live database, sends the scenario list through the text path and through the voice path (the text is injected where speech recognition hands off, with ElevenLabs stubbed, so it uses Claude but not speech output), and reports pass or fail per scenario and per channel. A reply that claims a change the database does not show is a failure. Then it deletes the copy and stops the instance. The live database, the live services and the live checkout are never touched.
 
 The owner's own test list contains only subjective or hardware checks: how the voice sounds and feels, the mic, the speaker, the phone. Never ask him to type scenario phrases by hand. The reusable harness is `scripts/accept` (see [docs/BACKEND_TODO.md](docs/BACKEND_TODO.md#real-model-scenario-harness-built-nov-28-2026-first-pi-run-awaiting-approval)); its scenarios live in `acceptance/scenarios/`. Add a scenario there whenever a fix changes what Nova says or does to the task tables.
+
+**Which scenarios run when.** Scenarios live in one file per feature (`tasks.toml` for task requests and reads, `claims.toml` for the claim guard) plus `core.toml`, the small regression set (about six scenarios, one per part of the product) that every change must keep passing and that doubles as the smoke set.
+
+- **During the work:** the scenarios of the touched feature (`scripts/accept --commit <sha> --scenarios acceptance/scenarios/<feature>.toml`). Add a scenario to that feature's file with every fix that changes what Nova says or does.
+- **Before a deploy:** the touched feature's file plus `core.toml` (repeat `--scenarios`), on the new code. Before a **Large** deploy: the full suite, every file in `acceptance/scenarios/` (`scripts/accept --commit <sha>` with no `--scenarios`).
+- **After a deploy:** only the smoke set, `scripts/accept --commit <sha> --smoke` (about five minutes, a dozen cases), compared with the same scenarios from the run before. **If the deploy carried a migration,** run the same selection as before the deploy instead.
+- A scenario enters `core.toml` only when it guards something every deploy must keep and has passed every run for a week. A recorded gap (`known_limit`) never goes in it.
+
+## Deploys and roles
+
+- **Batch the small ones.** Small and Medium fixes wait and ship together, at most one deploy a day, unless something is urgent: production is broken, or he says so. A Large change deploys on its own, with its own plan. Every deploy keeps the rules above: a fresh backup, a rollback, the harness runs, and his approval before `scripts/deploy.sh`.
+- **One release terminal owns `main`.** It merges, writes the deploy plan, runs the harness before and after, and deploys once he approves. **Feature terminals** build on their own branches in their own worktrees, keep the tests green and hand the branch over with a short handoff note ([handoff workflow](docs/SESSION_START.md)). They never push to `main`, merge or deploy.
 
 ## Reviewer selection (until Dec 27 2026)
 
