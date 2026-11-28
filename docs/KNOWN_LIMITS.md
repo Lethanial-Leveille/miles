@@ -96,3 +96,13 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 - **Note** `files/src/tests/test_intent_task_context.py:81` The tests cover only how the prompt is built. Nothing covers the target-copy refusal in F1, the bare-stop archive in F2, or what happens past the cap in F3. (found by the review loop at f51e726)
 
 - **Decision** `src/task_intent.py` BARE STOP (owner's rule, kept Nov 28 2026). A bare "stop reading" on a daily task archives it, because "stop" is one of the clear stop words in the approved contract (a bare "cancel" asks). Now that the intent step is told his task titles, more everyday sentences that start with stop or cancel reach a task. The loop's reviewer asked whether a bare stop should ask "Skip today or stop it for good?" like a bare cancel. That would change the approved rule, so it stays as is until he says otherwise.
+
+- **Note** `files/acceptance/scenarios/tasks.toml:196` In cancel-that-then-both every effect is independently optional, so archiving only Stretching, or one archive plus one skip, passes even though the user said 'both'. (found by the review loop at 58b9411)
+
+- **Note** `files/acceptance/guards.py:207` install_stubs replaces push.notify and calendar_tools._service only on their own modules, and the self test checks attribute markers, not whether they take effect. A module that did `from push import notify`, or a calendar refactor that stops using `_service`, keeps the real function while the self test reports it stubbed. (found by the review loop at 58b9411)
+
+- **Note** `files/acceptance/runner.py:445` If the runner is SIGKILLed or the Pi loses power, the Anthropic key file, the copy of the live database and the running instance are left in /tmp, because cleanup only runs in finally. (found by the review loop at 58b9411)
+
+- **Note** `files/acceptance/scenarios/tasks.toml:234` The no-tool-no-claim turns, like several others, have no reply assertions, so they rely entirely on the weak first-word claim check (F1, F2). (found by the review loop at 58b9411)
+
+- **Should fix** `files/acceptance/runner.py:296` The instance starts with the app's startup jobs running on a full copy of the live data, and the database is reset and seeded only after the instance is already up. (found by the review loop at 58b9411)
