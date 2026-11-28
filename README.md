@@ -154,6 +154,8 @@ Some actions leave the Pi entirely: texting a student's family a reminder with t
 * A reminder is two iMessages from one approval: the words, then the Zoom link alone. The payload's `parts` must join (with a blank line) to exactly the text on the card, and each part must pass the same check, or the Pi refuses it. The Mac sends each part once, in order. If the second fails after the first went, it says which part failed and never resends the first.
 * The Mac drafts nothing within 30 minutes of a session's start, and checks again at the moment of sending. An approved text that hits the cutoff is not sent; he gets "Missed reminder for <Name> <time>, text them yourself if needed."
 
+**Tutoring session follow ups.** About 15 minutes after one of his Evallo sessions ends, the Mac proposes an `evallo_status` request and Nova pushes "How did Alex's session go?" with Completed, Canceled and Skip. The Pi refuses a proposal unless the Evallo filter is active and the session id is in his verified set. There is no plain Approve for it: `POST /approvals/{id}/choose` with `{"choice": "Completed"}` or `"Canceled"` stores the choice, approves the request and writes the audit row in one transaction, and only the Mac's claim then marks it in Evallo. Canceled emails the family and cannot be undone, and the push says so. After the Mac reports a Canceled as confirmed, the Pi makes one `reschedule_offer` ("Want to reschedule Alex's session?", Yes or No). Yes adds the task "Reschedule Alex's session" on the Pi and nothing changes in Evallo. The Mac never claims that request. The push carries the student's first name, the day and the start and end times, never a last name. A tapped request nobody claims for 5 minutes pushes one "waiting" alert, and one claimed but unreported for 10 minutes pushes one "never reported, check Evallo" alert. The Pi saves no schema change for this.
+
 `/agent/notify` takes `title`, `body` (the lock screen's 500 characters), an optional `detail` (up to 1800), `approval_id` and `error`. They ride in the push, so a tap opens Nova's error screen with the whole message, or Approvals on that request.
 
 ### The Mac Watchdog and Expired Logins
@@ -267,7 +269,7 @@ Live at `https://miles.lethanial.com`.
 | `/sessions/{session_id}/close` | POST | Yes |
 | `/capture` | POST, a capture key instead of a login: adds one task or list item, reads nothing | Key |
 | `/approvals`, `/approvals/{approval_id}` | GET | Yes |
-| `/approvals/{approval_id}/approve`, `/approvals/{approval_id}/skip` | POST | Yes, full login only |
+| `/approvals/{approval_id}/approve`, `/approvals/{approval_id}/skip`, `/approvals/{approval_id}/choose` | POST | Yes, full login only |
 | `/auth/agent` | POST | Yes, issues the Mac's agent token |
 | `/agent/approvals`, `/agent/approvals/claim`, `/agent/approvals/{approval_id}/result`, `/agent/notify` | POST | Agent token |
 | `/agent/contacts` | PUT | Agent token |

@@ -1,0 +1,106 @@
+"""The two once-only alerts for a tapped session status, and the new hourly job."""
+
+import sqlite3
+from datetime import datetime, timedelta
+
+import pytest
+
+import agent_watchdog as W
+import approvals
+import database
+import evallo_filter
+import push
+
+ET = W.TZ
+T0 = datetime(2026, 11, 28, 16, 0, tzinfo=ET)
+SID = "0123456789abcdef01234567"
+
+
+@pytest.fixture
+def pushes(monkeypatch):
+    sent = []
+    monkeypatch.setattr(push, "notify", lambda title, body, **k: sent.append((title, body, k)) or 1)
+    return sent
+
+
+@pytest.fixture(autouse=True)
+def verified(monkeypatch):
+    class Active(evallo_filter.State):
+        def outcome(self, now):
+            return "active"
+    monkeypatch.setattr(evallo_filter, "load_state", lambda: Active(ids=frozenset({SID})))
+
+
+def tapped(choice="Completed"):
+    row, _ = approvals.propose(
+        "evallo_status", "Alex's session", None, None,
+        {"session_id": SID, "first_name": "Alex", "start": "2026-11-28T15:15:00-05:00",
+         "end": "2026-11-28T16:00:00-05:00", "options": ["Completed", "Canceled"]},
+        f"evallo_followup:{SID}", now=T0)
+    approvals.choose(row["id"], choice, now=T0)
+    return row["id"]
+
+
+def test_unclaimed_alert_after_five_minutes_once(db, pushes):
+    tapped()
+    assert W.check(now=T0 + timedelta(minutes=4)) == []
+    (body,) = W.check(now=T0 + timedelta(minutes=5))
+    assert body == ("Marking Alex's session Completed is waiting. The Mac is not checking in. "
+                    "It expires at 6:00 PM.")
+    assert W.check(now=T0 + timedelta(minutes=30)) == [] and len(pushes) == 1
+
+
+def test_event_is_written_before_the_push(db, monkeypatch):
+    aid = tapped()
+    seen = []
+
+    def spy(title, body, **k):
+        conn = sqlite3.connect(database.DB_PATH)
+        seen.append(conn.execute("SELECT COUNT(*) FROM approval_events WHERE approval_id = ? "
+                                 "AND event = 'waiting_alerted'", (aid,)).fetchone()[0])
+        return 0
+    monkeypatch.setattr(push, "notify", spy)
+    W.check(now=T0 + timedelta(minutes=6))
+    W.check(now=T0 + timedelta(minutes=7))
+    assert seen == [1]
+
+
+def test_claimed_in_time_has_no_waiting_alert(db, pushes):
+    tapped()
+    approvals.claim_approved(now=T0 + timedelta(minutes=2))
+    assert W.check(now=T0 + timedelta(minutes=6)) == []
+
+
+def test_unreported_alert_after_ten_minutes_once(db, pushes):
+    tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    assert W.check(now=T0 + timedelta(minutes=10)) == []
+    (body,) = W.check(now=T0 + timedelta(minutes=11))
+    assert "never reported" in body and "Check Evallo" in body
+    assert W.check(now=T0 + timedelta(minutes=40)) == [] and len(pushes) == 1
+
+
+def test_finished_and_expired_requests_are_not_alerted(db, pushes, monkeypatch):
+    aid = tapped()
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    approvals.report(aid, True, "COMPLETED", now=T0 + timedelta(minutes=3))
+    assert W.check(now=T0 + timedelta(minutes=30)) == []
+    sid2 = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    state = evallo_filter.State(ids=frozenset({sid2}))
+    monkeypatch.setattr(state, "outcome", lambda now: "active")
+    monkeypatch.setattr(evallo_filter, "load_state", lambda: state)
+    row, _ = approvals.propose(
+        "evallo_status", "Jordan", None, None,
+        {"session_id": sid2, "first_name": "Jordan", "start": "2026-11-28T15:15:00-05:00",
+         "end": "2026-11-28T16:00:00-05:00", "options": ["Completed", "Canceled"]},
+        f"evallo_followup:{sid2}", now=T0)
+    approvals.choose(row["id"], "Completed", now=T0)
+    # Nobody claimed it and it has expired: no alert.
+    assert W.check(now=T0 + timedelta(hours=2, minutes=1)) == []
+    assert pushes == []
+
+
+def test_followup_job_alerts_like_the_sessions_push(db, pushes):
+    assert W.HOURLY_JOBS["session_followups"] == "The session follow up check"
+    W.job_report("session_followups", "2026-11-28", False, "login expired", now=T0)
+    assert "The session follow up check failed" in pushes[0][1]
