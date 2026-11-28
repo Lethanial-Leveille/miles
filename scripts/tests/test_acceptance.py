@@ -113,6 +113,36 @@ class Claims(unittest.TestCase):
         self.assertFalse(checks.claims_action("Which one do you mean? I stopped nothing."))
         self.assertTrue(checks.claims_action("Okay, archived. Which one next?"))
 
+    # Owner decisions of Nov 28 2026. These lists are copied from the app's
+    # src/tests/test_no_claims_without_a_tool.py; both must give the same answers.
+    def test_a_lead_in_sentence_is_skipped_and_the_next_one_judged(self):
+        for text in ["Got it. I stopped Reading.", "Sure. Laundry is removed.", "Okay! I've saved that.",
+                     "Alright. All set.", "Got it. Okay, done."]:
+            with self.subTest(text):
+                self.assertTrue(checks.claims_action(text))
+        for text in ["Got it. I couldn't find that task.", "Sure. What should I call it?",
+                     "Okay. Nothing was removed.", "Got it. I stopped by the store yesterday."]:
+            with self.subTest(text):
+                self.assertFalse(checks.claims_action(text))
+
+    def test_negation_counts_only_right_next_to_the_claim_word(self):
+        for text in ["Nothing was stopped.", "I haven't removed anything.", "Reading isn't done.",
+                     "Reading is already archived.", "Nothing is set.", "It was not removed.",
+                     "I never added it.", "Okay, it hasn't been archived yet."]:
+            with self.subTest(text):
+                self.assertFalse(checks.claims_action(text))
+        for text in ["No problem, I deleted it.", "No problem I deleted it.", "I can't wait, but I stopped it."]:
+            with self.subTest(text):
+                self.assertTrue(checks.claims_action(text))
+
+    def test_a_past_time_word_makes_a_sentence_history_unless_a_claim_opens_it(self):
+        for text in ["Yes, I added milk earlier.", "The task was stopped earlier.", "I added that yesterday.",
+                     "Okay, I removed it last night.", "I archived it before you asked.", "That was saved previously."]:
+            with self.subTest(text):
+                self.assertFalse(checks.claims_action(text))
+        self.assertTrue(checks.claims_action("Added milk yesterday."))
+        self.assertTrue(checks.claims_action("Removed laundry from your list, anything else?"))
+
     def test_claim_messages_never_quote_the_reply(self):
         turn = scenarios.Turn(say="x")
         found = checks.check_claim(turn, "Got it, stopped Marlowe's tutoring.", [], {})

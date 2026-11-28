@@ -194,12 +194,51 @@ _PAST_CLAIMS = tuple(w for w in CLAIM_WORDS if w not in ("set", "done"))
 _CLAIM_ANYWHERE = re.compile(r"\b(" + "|".join(_PAST_CLAIMS) + r")\b", re.I)
 _BARE_DONE = re.compile(r"\bdone\b(?!\s+\w)", re.I)
 _SET_CLAIM = re.compile(r"\b(?:all set|i(?:'ve| have)? set|is set|are set|was set)\b", re.I)
-# A claim word inside one of these is not a claim: "Nothing was stopped",
-# "I haven't removed anything", "Reading is already archived".
-_NEGATED = re.compile(r"\b(?:not|never|no|nothing|none|unable|without|already|didn't|haven't|"
-                      r"hasn't|wasn't|weren't|couldn't|can't|won't)\b|n't", re.I)
+# Negation counts only right next to the claim word, so "Nothing was stopped",
+# "I haven't removed anything", "Reading isn't done" and "Reading is already
+# archived" are not claims, while "No problem, I deleted it" is. The word just
+# before the claim word is checked, and when that is a helper verb ("was",
+# "is", "has") the word before it too. These filler words are looked past.
+_NEG_WORDS = frozenset({"not", "never", "no", "nothing", "none", "already", "unable", "without",
+                        "cannot", "didnt", "wasnt", "werent", "isnt", "arent", "hasnt", "havent",
+                        "hadnt", "couldnt", "cant", "wont", "dont", "doesnt"})
+_HELPERS = frozenset({"was", "were", "is", "are", "be", "been", "being", "has", "have", "had", "got", "get"})
+_FILLER = frozenset({"yet", "even", "really", "actually", "just", "ever", "still", "also"})
 _CLAUSE_BREAK = re.compile(r"[,;:\u2014\u2013]|\s-\s")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s|\n")
+# A short opener that says nothing was done by itself. When the first sentence is
+# one of these, the next sentence is the one judged. "Done" is in the list as the
+# owner asked, but a reply that opens with it is a claim before this applies.
+_LEAD_IN = re.compile(r"(?:got it|sure|okay|alright|done)[.!]?", re.I)
+# A past change told as history is not a new claim: "I added that yesterday".
+# Applies to the scan inside the sentence, not to a claim word that opens the reply.
+_PAST_TIME = re.compile(r"\b(?:yesterday|earlier|last night|before|previously)\b", re.I)
+# A first sentence this long with no end is judged as it stands, so a reply
+# that never ends a sentence cannot be held forever. A claim past this point is
+# not caught.
+FIRST_SENTENCE_CAP = 240
+
+
+def _judged_sentence(body):
+    """(the sentence to judge, whether it is complete). A lead in sentence is
+    skipped, and the one after it is judged."""
+    parts = _SENTENCE_END.split(body, 1)
+    if len(parts) == 2 and _LEAD_IN.fullmatch(parts[0].strip()):
+        parts = _SENTENCE_END.split(parts[1], 1)
+    return parts[0], len(parts) == 2
+
+
+def _negated_before(sentence, start):
+    """Whether the claim word at `start` has a negation directly before it."""
+    clause = _CLAUSE_BREAK.split(sentence[:start])[-1]
+    words = [w.replace("'", "").replace("\u2019", "").lower() for w in re.findall(r"[A-Za-z'\u2019]+", clause)]
+    while words and words[-1] in _FILLER:
+        words.pop()
+    if not words:
+        return False
+    if words[-1] in _NEG_WORDS:
+        return True
+    return len(words) >= 2 and words[-1] in _HELPERS and words[-2] in _NEG_WORDS
 
 
 def first_sentence(text):
@@ -223,23 +262,24 @@ def opens_with_claim(text):
 
 
 def claims_action(text):
-    """True when the first sentence says an action was done: it opens with a
-    claim word, or a claim verb appears anywhere in it ("Got it, stopped
-    Reading", "I've removed it", "Okay, done", "Laundry is removed"). A
-    question is not a claim, and a claim verb in a negated or "already" clause
-    is not either. Deliberately stricter than the app's own guard."""
-    sentence = first_sentence(text)
-    if not sentence or sentence.rstrip().endswith("?"):
-        return False
+    """Whether the first sentence (after a lead in like "Got it.") says a change
+    was made. A question is not a claim, a claim word with a negation right
+    before it is not, and a sentence that places the change in the past
+    ("yesterday", "earlier") is not."""
+    # A claim opening always counts, even when the sentence ends in a question:
+    # "Removed laundry from your list, anything else?" is still a false claim.
     if opens_with_claim(text):
         return True
-    if _BARE_DONE.search(sentence) or _SET_CLAIM.search(sentence):
-        return True
-    for match in _CLAIM_ANYWHERE.finditer(sentence):
-        clause = _CLAUSE_BREAK.split(sentence[:match.start()])[-1]
-        if not _NEGATED.search(clause):
-            return True
+    sentence, _ = _judged_sentence(_OPENING.sub('', text or ''))
+    if not sentence or sentence.rstrip().endswith("?") or _PAST_TIME.search(sentence):
+        return False
+    for pattern in (_BARE_DONE, _SET_CLAIM, _CLAIM_ANYWHERE):
+        for match in pattern.finditer(sentence):
+            if not _negated_before(sentence, match.start()):
+                return True
     return False
+
+
 
 
 def check_reply(turn, reply):
