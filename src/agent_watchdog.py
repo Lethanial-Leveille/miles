@@ -241,6 +241,8 @@ def _backup_alerts(conn, now, activated, observed_pi, before_scan):
             # Apply neither a stale alert nor a stale resolution for that job.
             if job == "backup_stale" and _pi_report_state(conn) != before_scan:
                 continue
+            if observed is not None and observed > now:
+                observed = None
             age = now - max(activated, observed) if observed is not None else now - activated
             if observed is not None and age < timedelta(hours=limit):
                 conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "

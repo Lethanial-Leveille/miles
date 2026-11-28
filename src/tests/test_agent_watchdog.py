@@ -423,3 +423,28 @@ def test_live_database_writes_continue_during_freshness_scan_and_win_over_stale_
     with closing(sqlite3.connect(db.DB_PATH)) as independent:
         assert independent.execute("SELECT count(*) FROM agent_heartbeats").fetchone() == (1,)
     assert not any(a["job"] in W.STALE_BACKUPS for a in W.open_alerts())
+
+
+def test_future_dated_pull_does_not_mask_staleness(db, pushes, monkeypatch):
+    """A backup_pull receipt timestamped in the future must not hide a stale alert."""
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+
+    # Advance the clock 80 hours past activation (well past the 72-hour limit).
+    later = started + timedelta(hours=80)
+
+    # Insert a backup_pull success with reported_at 48 hours AFTER the check time (future).
+    future_report = later + timedelta(hours=48)
+    W.job_report("backup_pull", future_report.date().isoformat(), True, "verified",
+                 now=future_report)
+
+    # At check time 80 hours after activation, the future-dated receipt must NOT mask staleness.
+    W.check(now=later)
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert "backup_pull_stale" in open_jobs, (
+        "A future-dated pull receipt must not mask the staleness alert"
+    )

@@ -49,3 +49,9 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 - **Known limit** `src/task_intent.py` REGRESSION. W4: a `no_change` result skips the "multiple changes" finding, so the gate can offer a non covered write tool on that turn. Those tools keep their own guards and confirm first flows.
 
 - **Known limit** `src/task_intent.py` REGRESSION, tiny. W5: the reminder time check drops the UTC offset before subtracting, so on the one day a year daylight saving ends a reminder can be an hour late.
+
+## Nightly backup open items
+
+- **Known limit** `src/nightly_backup.py` Cleanup can touch an active staged snapshot if the nightly directory identity changes between the check() validation and cleanup_staging(). The window requires a concurrent process running as the backup account to replace the directory. The existing check() call immediately before cleanup serializes the common case. Making cleanup fully fd-relative would require passing root_fd through cleanup_staging and using fd-relative rmtree, which is not trivially available. Keep this as a known limit and retain extra backups on any check() failure.
+
+- **Known limit** `src/nightly_backup.py` / `scripts/backup_pull.py` Inventory (_verified_candidates / verified_sets) and the subsequent retention step (prune) can operate against different directory state if the nightly root is replaced between them. On the Pi, check() between inventory and prune catches a replaced root. On the Mac, the lock prevents concurrent runs but there is no fd anchor for the pruning path. A TOCTOU replacement would cause prune to attempt renames of paths that no longer exist, resulting in ENOENT errors caught as retention failures (not data loss). The conservative behavior already applies: retention failures are reported and the published backup is preserved.
