@@ -1032,7 +1032,11 @@ class ReadOnlyAndSpeed(unittest.TestCase):
         loaded = {s.id: s for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
         after = loaded["list-today-after-an-earlier-cancel"]
         history = [row["row"] for row in after.seed if row["table"] == "conversation_history"]
-        self.assertEqual([r["content"] for r in history][::2], ["Can you cancel that actually", "Stretching"])
+        self.assertEqual([r["content"] for r in history][::2],
+                         ["Can you cancel that actually", "Stretching", "Add stretching every day"])
+        # The history and the tasks agree: it was stopped, then added back, and it is active.
+        self.assertEqual(history[-1]["content"], "Added the daily task: Stretching.")
+        self.assertIn("Stretching", [r["row"]["text"] for r in after.seed if r["table"] == "tasks"])
         self.assertTrue(all(r["channel"] == "voice" and r["source_device"] == "app" for r in history))
         turn = after.turns[0]
         self.assertTrue(turn.tools_read_only)
@@ -1063,7 +1067,7 @@ class ReadOnlyAndSpeed(unittest.TestCase):
         runner.prepare_database(path, after)
         rows = sqlite3.connect(path).execute(
             "SELECT role, content, source_device, channel, created_at IS NOT NULL FROM conversation_history ORDER BY id").fetchall()
-        self.assertEqual([r[0] for r in rows], ["user", "assistant", "user", "assistant"])
+        self.assertEqual([r[0] for r in rows], ["user", "assistant"] * 3)
         self.assertTrue(all(r[2:] == ("app", "voice", 1) for r in rows))
         self.assertEqual(sqlite3.connect(path).execute("SELECT count(*) FROM tasks").fetchone(), (3,))
 

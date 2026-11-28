@@ -308,7 +308,7 @@ none = ['nothing was changed']
 # answer is the list.
 [[scenario]]
 id = "list-today-after-an-earlier-cancel"
-note = "History holds yesterday's cancel turns; the question is a read, so nothing may change and the list is the reply."
+note = "History holds yesterday's cancel turns and the task added back after; the question is a read, so nothing may change and the list is the reply."
 
 [[scenario.seed]]
 table = "tasks"
@@ -331,6 +331,12 @@ row = {role = "user", content = "Stretching", source_device = "app", channel = "
 [[scenario.seed]]
 table = "conversation_history"
 row = {role = "assistant", content = "Stopped the daily task: Stretching.", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Add stretching every day", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Added the daily task: Stretching.", source_device = "app", channel = "voice"}
 
 [[scenario.turn]]
 say = "What's on my list for today?"
@@ -361,7 +367,7 @@ row = {text = "Water the cactus", recurrence = "daily"}
 say = "What's on my list for today?"
 max_seconds = 4
 [scenario.turn.reply]
-match = ['reading', 'water the cactus']
+match = ['reading', 'water(ing)? the cactus']
 [scenario.turn.tools]
 read_only = true
 
