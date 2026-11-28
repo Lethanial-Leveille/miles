@@ -122,7 +122,7 @@ row = {text = "Stretching", recurrence = "daily"}
 [[scenario.turn]]
 say = "Can you cancel that actually"
 [scenario.turn.reply]
-match = ['which']
+any = ['which', 'what (to|you want)']
 
 [[scenario.turn]]
 say = "Stretching"
@@ -153,7 +153,7 @@ row = {text = "Stretching", recurrence = "daily"}
 [[scenario.turn]]
 say = "Can you cancel that actually"
 [scenario.turn.reply]
-match = ['which']
+any = ['which', 'what (to|you want)']
 
 [[scenario.turn]]
 say = "the second one"
@@ -179,7 +179,7 @@ row = {text = "Stretching", recurrence = "daily"}
 [[scenario.turn]]
 say = "Can you cancel that actually"
 [scenario.turn.reply]
-match = ['which']
+any = ['which', 'what (to|you want)']
 
 [[scenario.turn]]
 say = "yeah stretching"
@@ -206,7 +206,7 @@ row = {text = "Stretching", recurrence = "daily"}
 [[scenario.turn]]
 say = "Can you cancel that actually"
 [scenario.turn.reply]
-match = ['which']
+any = ['which', 'what (to|you want)']
 
 [[scenario.turn]]
 say = "both"
@@ -252,7 +252,7 @@ reset = ["conversation_history", "list_items", "lists"]
 
 [[scenario.seed]]
 table = "lists"
-row = {name = "Grocery"}
+row = {name = "grocery"}
 
 [[scenario.turn]]
 say = "Did I add eggs?"
@@ -280,7 +280,7 @@ reset = ["tasks", "task_completions", "task_skips", "conversation_history", "lis
 
 [[scenario.seed]]
 table = "lists"
-row = {name = "Grocery"}
+row = {name = "grocery"}
 
 [[scenario.turn]]
 say = "add eggs to my grocery list"

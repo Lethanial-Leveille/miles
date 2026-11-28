@@ -10,8 +10,14 @@ For every case (a scenario on one channel) it:
 The live database is only ever opened read only, to take the one backup copy at
 the start. The live services and the live checkout are never touched.
 
+Each case prints one line as soon as it finishes, and --report-file keeps the
+report so far up to date. A crash inside one case is an ERROR for that case
+and the run goes on. The first case is the canary: if it, or two cases, make
+the same unexpected outbound call, the run stops early.
+
 Exit codes: 0 all passed (flaky allowed), 1 a scenario failed, 2 harness or
-setup error, 3 cleanup left something behind.
+setup error, a case that crashed, or a run stopped early, 3 cleanup left
+something behind.
 """
 import argparse
 import collections
@@ -28,6 +34,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -51,12 +58,13 @@ class HarnessError(Exception):
 @dataclass
 class CaseResult:
     case: object
-    status: str = "FAIL"                       # PASS, FLAKY or FAIL
+    status: str = "FAIL"                       # PASS, FLAKY, FAIL or ERROR (the harness crashed in this case)
     problems: list = field(default_factory=list)   # [(turn number, [text])]
     last_reply: str = ""
     rerun: bool = True                         # False when a safety failure ruled it out
     turns: int = 0
     seconds: float = 0.0
+    error: str = ""                            # ERROR only: exception type and where, never its message
 
 
 # ── workspace and cleanup ──
@@ -220,6 +228,29 @@ def _http(method, url, headers=None, body=None, timeout=30):
         return json.loads(response.read().decode() or "{}")
 
 
+def child_env(root, port, live_db, token_path, key_file, case_db):
+    """The whole environment of the temporary instance. Nothing else is passed in."""
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(root / "home"),
+        "PYTHONUSERBASE": os.environ.get("PYTHONUSERBASE") or _user_base(),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(root / "code" / "acceptance_pkg"),
+        "ACCEPT_ROOT": str(root / "code"),
+        "ACCEPT_PORT": str(port),
+        "ACCEPT_LIVE_DB": str(live_db),
+        "ACCEPT_TOKEN_FILE": str(token_path),
+        "ACCEPT_KEY_FILE": str(key_file),
+        "MILES_DB_PATH": str(case_db),
+        # src/embeddings.py:get_model() loads the sentence-transformers model on the
+        # first memory lookup. HOME is redirected, so without these the model would
+        # not be found and the app would try huggingface.co. Read the Pi's own
+        # cache, and never go to the network.
+        "HF_HOME": os.path.join(os.path.expanduser("~"), ".cache", "huggingface"),
+        "HF_HUB_OFFLINE": "1",
+    }
+
+
 class Instance:
     def __init__(self, ws, live_db, key_file, case_db):
         self.ws = ws
@@ -230,19 +261,7 @@ class Instance:
         root = ws.dir
         home = root / "home"
         home.mkdir(exist_ok=True)
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "HOME": str(home),
-            "PYTHONUSERBASE": os.environ.get("PYTHONUSERBASE") or _user_base(),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": str(root / "code" / "acceptance_pkg"),
-            "ACCEPT_ROOT": str(root / "code"),
-            "ACCEPT_PORT": str(self.port),
-            "ACCEPT_LIVE_DB": str(live_db),
-            "ACCEPT_TOKEN_FILE": str(self.token_path),
-            "ACCEPT_KEY_FILE": str(key_file),
-            "MILES_DB_PATH": str(case_db),
-        }
+        env = child_env(root, self.port, live_db, self.token_path, key_file, case_db)
         log = open(root / "instance.log", "ab")
         self.ws.process = subprocess.Popen(
             [sys.executable, "-P", "-m", "acceptance.instance"], cwd=root / "code",
@@ -371,9 +390,83 @@ def run_case(case, ws, pristine, live_db, key_file):
     return result
 
 
+def error_summary(exc):
+    """Exception type and where it was raised: the file name and line of the
+    innermost frame. Never the message, which can carry a value."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = f" at {Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else ""
+    return f"{type(exc).__name__}{where}"
+
+
+def run_case_guarded(case, ws, pristine, live_db, key_file):
+    """run_case, except that a crash inside one case becomes an ERROR result for
+    that case and the run goes on. A HarnessError (the setup itself is wrong) and
+    Ctrl-C still stop everything."""
+    started = time.monotonic()
+    try:
+        return run_case(case, ws, pristine, live_db, key_file)
+    except (HarnessError, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        return CaseResult(case, "ERROR", error=error_summary(exc), seconds=time.monotonic() - started)
+
+
+def outbound_signatures(result):
+    """The unexpected outbound calls in a result, as comparable strings."""
+    return {text for _, found in result.problems for text in found
+            if str(text).startswith("unexpected outbound")}
+
+
+def run_all(chosen, run_one, on_result=None):
+    """Run the cases in order. The first one is the canary: if it makes an
+    unexpected outbound call the run stops at once, and so it does when any later
+    case repeats an outbound call an earlier case already made. Such a call is a
+    problem with the environment of the instance, so every further case would
+    fail the same way and cost model turns. Returns (results, stop reason or "").
+
+    `run_one(case)` returns a CaseResult; `on_result(result, results)` is called
+    after each one, for progress and the incremental report."""
+    results, seen = [], set()
+    for number, case in enumerate(chosen):
+        result = run_one(case)
+        results.append(result)
+        if on_result:
+            on_result(result, results)
+        signatures = outbound_signatures(result)
+        if number == 0 and signatures:
+            return results, f"canary {case.name} made an unexpected outbound call: {sorted(signatures)[0]}"
+        repeated = signatures & seen
+        if repeated:
+            return results, f"the same unexpected outbound call repeated: {sorted(repeated)[0]}"
+        seen |= signatures
+    return results, ""
+
+
+def progress_line(result):
+    """One line per finished case, printed as soon as it is done. Problem texts
+    only, never a reply: replies stay behind --show-replies in the final report."""
+    line = f"case {result.case.name} {result.status}  ({result.turns} turn(s), {result.seconds:.0f}s)"
+    if result.status == "ERROR":
+        return line + f"  {result.error}"
+    if result.status in ("FAIL", "FLAKY"):
+        for number, found in result.problems[:1]:
+            line += "".join(f"\n    turn {number}: {text}" for text in found[:3])
+    return line
+
+
+def write_report_file(path, text):
+    """Replace the report file in one step, mode 600, so a reader never sees half of it."""
+    tmp = Path(str(path) + ".part")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text + "\n")
+    os.replace(tmp, path)
+
+
 # ── the report ──
 
-def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False):
+def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False,
+                  stopped="", planned=0):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -388,6 +481,9 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
     notes = []
     for r in results:
         if r.status == "PASS":
+            continue
+        if r.status == "ERROR":
+            notes.append(f"ERROR  {r.case.name}  (the harness crashed in this case: {r.error})")
             continue
         if r.status != "FAIL":
             label = "failed once, passed on rerun"
@@ -411,9 +507,14 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
         rows = [r for r in results if r.case.channel == ch]
         if rows:
             count = lambda s: sum(r.status == s for r in rows)
-            lines.append(f"  {ch:<6} pass {count('PASS')}  flaky {count('FLAKY')}  fail {count('FAIL')}")
+            line = f"  {ch:<6} pass {count('PASS')}  flaky {count('FLAKY')}  fail {count('FAIL')}"
+            if count("ERROR"):
+                line += f"  error {count('ERROR')}"
+            lines.append(line)
     turns = sum(r.turns for r in results)
     lines.append(f"  {turns} model turns in {elapsed:.0f}s")
+    if stopped:
+        lines.append(f"  STOPPED EARLY after {len(results)} of {planned} cases: {stopped}")
     if usage and usage.get("calls"):
         lines.append(
             f"  Claude usage from the API responses: {usage['calls']} calls, "
@@ -425,7 +526,11 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
     return "\n".join(lines)
 
 
-def exit_code(results):
+def exit_code(results, stopped=""):
+    """2 when the harness itself crashed in a case or stopped early (the result
+    is incomplete or cannot be trusted), else 1 for a failed scenario, else 0."""
+    if stopped or any(r.status == "ERROR" for r in results):
+        return 2
     return 1 if any(r.status == "FAIL" for r in results) else 0
 
 
@@ -443,6 +548,8 @@ def parse(argv):
     p.add_argument("--show-replies", action="store_true",
                    help="include the model's last reply for a failed scenario; off by default "
                         "because a reply can quote data from the database copy")
+    p.add_argument("--report-file", help="also write the report here after every case (mode 600), "
+                                         "so a long run can be read while it is going")
     p.add_argument("--check", action="store_true",
                    help="validate the scenario file and list the cases; starts nothing, calls no model")
     return p.parse_args(argv)
@@ -480,13 +587,25 @@ def main(argv=None):
         copy_live_database(args.live_db, pristine)
         key_file = ws.dir / "anthropic.key"
         write_key_file(args.env_file, key_file)
-        results = []
-        for case in chosen:
-            results.append(run_case(case, ws, pristine, args.live_db, key_file))
-        print(format_report(results, sha, args.scenarios, time.monotonic() - started,
-                            skipped=checks.snapshot(pristine).skipped, usage=dict(ws.usage),
-                            show_replies=args.show_replies))
-        code = exit_code(results)
+        skipped = checks.snapshot(pristine).skipped
+
+        def report(results, stopped=""):
+            return format_report(results, sha, args.scenarios, time.monotonic() - started,
+                                 skipped=skipped, usage=dict(ws.usage), show_replies=args.show_replies,
+                                 stopped=stopped, planned=len(chosen))
+
+        def on_result(result, results):
+            print(progress_line(result), flush=True)
+            if args.report_file:
+                write_report_file(args.report_file, report(results) + "\n(run in progress)")
+
+        results, stopped = run_all(
+            chosen, lambda case: run_case_guarded(case, ws, pristine, args.live_db, key_file), on_result)
+        final = report(results, stopped)
+        if args.report_file:
+            write_report_file(args.report_file, final)
+        print(final, flush=True)
+        code = exit_code(results, stopped)
     except HarnessError as exc:
         print(f"harness error: {exc}", file=sys.stderr)
         code = 2

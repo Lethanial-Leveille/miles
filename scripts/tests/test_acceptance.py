@@ -640,5 +640,161 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.run_cli("--check", "--scenarios", str(bad)).returncode, 2)
 
 
+class VoiceFailure(unittest.TestCase):
+    """check_spoken once crashed on any voice case with a plain string problem."""
+
+    def test_a_voice_case_that_fails_the_reply_check_does_not_crash(self):
+        turn = scenarios.Turn(say="x", match=["which"])
+        found = checks.evaluate(turn, "voice", "Nope.", {}, [], spoken=["Nope."])
+        self.assertTrue(any(str(p).startswith("spoken: reply missing") for p in found))
+        self.assertFalse(any(getattr(p, "hard", False) for p in found if str(p).startswith("spoken:")))
+
+    def test_the_hard_flag_survives_the_spoken_prefix(self):
+        turn = scenarios.Turn(say="x")
+        found = checks.check_spoken(turn, ["Done, I stopped it."], [("list_tasks", True)], {})
+        claims = [p for p in found if "claims an action" in p]
+        self.assertTrue(claims and all(p.startswith("spoken: ") and p.hard for p in claims))
+
+    def test_a_plain_problem_stays_plain(self):
+        turn = scenarios.Turn(say="x", match=["which"])
+        found = checks.check_spoken(turn, ["Nope."], [], {})
+        self.assertTrue(found and not any(p.hard for p in found))
+
+
+class CaseCrashes(unittest.TestCase):
+    def case(self, name="s"):
+        return scenarios.Case(scenarios.Scenario(name, ["text"], "", [], [], []), "text")
+
+    def with_play(self, play):
+        saved = runner.play_case
+        runner.play_case = play
+        try:
+            return runner.run_case_guarded(self.case(), None, None, None, None)
+        finally:
+            runner.play_case = saved
+
+    def test_a_crash_becomes_an_error_with_type_and_line_but_not_the_message(self):
+        def boom(*a):
+            raise AttributeError("SECRET-VALUE-IN-MESSAGE")
+        result = self.with_play(boom)
+        self.assertEqual(result.status, "ERROR")
+        self.assertRegex(result.error, r"^AttributeError at test_acceptance\.py:\d+$")
+        self.assertNotIn("SECRET", result.error)
+        report = runner.format_report([result], "a" * 40, "t.toml", 1)
+        self.assertIn("harness crashed in this case", report)
+        self.assertNotIn("SECRET", report)
+        self.assertIn("error 1", report)
+        self.assertEqual(runner.exit_code([result]), 2)
+
+    def test_a_harness_error_and_ctrl_c_still_stop_everything(self):
+        for exc in (runner.HarnessError("setup wrong"), KeyboardInterrupt()):
+            def boom(*a, exc=exc):
+                raise exc
+            with self.subTest(type(exc).__name__), self.assertRaises(type(exc)):
+                self.with_play(boom)
+
+    def test_the_run_goes_on_after_a_crash(self):
+        cases = [self.case("a"), self.case("b")]
+        def one(case):
+            if case.scenario.id == "a":
+                return runner.CaseResult(case, "ERROR", error="KeyError at x.py:1")
+            return runner.CaseResult(case, "PASS")
+        results, stopped = runner.run_all(cases, one)
+        self.assertEqual([r.status for r in results], ["ERROR", "PASS"])
+        self.assertEqual(stopped, "")
+
+
+class Canary(unittest.TestCase):
+    def case(self, name):
+        return scenarios.Case(scenarios.Scenario(name, ["text"], "", [], [], []), "text")
+
+    def result(self, case, *messages, status="FAIL"):
+        problems = [(1, [checks.hard(m) for m in messages])] if messages else []
+        return runner.CaseResult(case, status if messages else "PASS", problems)
+
+    def run_with(self, outcomes):
+        cases = [self.case(f"c{i}") for i in range(len(outcomes))]
+        ran = []
+        def one(case):
+            ran.append(case.scenario.id)
+            return self.result(case, *outcomes[len(ran) - 1])
+        results, stopped = runner.run_all(cases, one)
+        return ran, results, stopped
+
+    def test_the_canary_stops_the_run_on_an_outbound_call(self):
+        ran, _, stopped = self.run_with([["unexpected outbound blocked_dns (huggingface.co)"], [], []])
+        self.assertEqual(ran, ["c0"])
+        self.assertIn("canary c0/text", stopped)
+
+    def test_a_repeated_outbound_call_stops_the_run(self):
+        out = "unexpected outbound blocked_dns (huggingface.co)"
+        ran, _, stopped = self.run_with([[], [out], [out], []])
+        self.assertEqual(ran, ["c0", "c1", "c2"])
+        self.assertIn("repeated", stopped)
+
+    def test_a_different_outbound_call_does_not_stop_it(self):
+        ran, _, stopped = self.run_with([[], ["unexpected outbound push"], ["unexpected outbound blocked_dns (x.test)"], []])
+        self.assertEqual(len(ran), 4)
+        self.assertEqual(stopped, "")
+
+    def test_ordinary_failures_do_not_stop_it(self):
+        ran, _, stopped = self.run_with([["unexpected added in tasks: 1 row(s)"], ["reply missing /x/"], []])
+        self.assertEqual(len(ran), 3)
+        self.assertEqual(stopped, "")
+
+    def test_stopping_early_is_in_the_report_and_exits_2(self):
+        out = "unexpected outbound blocked_dns (huggingface.co)"
+        _, results, stopped = self.run_with([[out], []])
+        report = runner.format_report(results, "a" * 40, "t.toml", 1, stopped=stopped, planned=2)
+        self.assertIn("STOPPED EARLY after 1 of 2 cases", report)
+        self.assertEqual(runner.exit_code(results, stopped), 2)
+
+
+class Progress(unittest.TestCase):
+    def test_a_progress_line_has_status_and_problems_but_no_reply(self):
+        case = scenarios.Case(scenarios.Scenario("water", ["text"], "", [], [], []), "text")
+        fail = runner.CaseResult(case, "FAIL", [(2, ["reply missing /x/"])], "PRIVATE REPLY", turns=2, seconds=7)
+        line = runner.progress_line(fail)
+        self.assertIn("case water/text FAIL", line)
+        self.assertIn("turn 2: reply missing /x/", line)
+        self.assertNotIn("PRIVATE", line)
+        self.assertEqual(runner.progress_line(runner.CaseResult(case, "PASS", turns=1, seconds=1)),
+                         "case water/text PASS  (1 turn(s), 1s)")
+        err = runner.CaseResult(case, "ERROR", error="KeyError at x.py:3")
+        self.assertIn("KeyError at x.py:3", runner.progress_line(err))
+
+    def test_callbacks_see_each_result_as_it_finishes(self):
+        cases = [scenarios.Case(scenarios.Scenario(n, ["text"], "", [], [], []), "text") for n in "ab"]
+        seen = []
+        runner.run_all(cases, lambda c: runner.CaseResult(c, "PASS"),
+                       lambda result, results: seen.append((result.case.scenario.id, len(results))))
+        self.assertEqual(seen, [("a", 1), ("b", 2)])
+
+    def test_the_report_file_is_replaced_whole_with_mode_600(self):
+        path = Path(tempfile.mkdtemp()) / "report.txt"
+        runner.write_report_file(path, "one")
+        runner.write_report_file(path, "two")
+        self.assertEqual(path.read_text(), "two\n")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertFalse(Path(str(path) + ".part").exists())
+
+    def test_report_file_option(self):
+        self.assertIsNone(runner.parse(["--check"]).report_file)
+        self.assertEqual(runner.parse(["--check", "--report-file", "r.txt"]).report_file, "r.txt")
+
+
+class InstanceEnv(unittest.TestCase):
+    def test_models_come_from_the_real_cache_and_never_the_network(self):
+        env = runner.child_env(Path("/w"), 1234, "/live.db", "/w/t", "/w/k", "/w/case.db")
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(env["HF_HOME"], os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
+        self.assertEqual(env["HOME"], "/w/home")
+
+    def test_nothing_secret_is_passed_in_the_environment(self):
+        env = runner.child_env(Path("/w"), 1234, "/live.db", "/w/t", "/w/k", "/w/case.db")
+        self.assertFalse([k for k in env if "KEY" in k.upper() and k != "ACCEPT_KEY_FILE"])
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+
 if __name__ == "__main__":
     unittest.main()

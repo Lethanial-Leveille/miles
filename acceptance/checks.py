@@ -319,9 +319,9 @@ def check_spoken(turn, spoken, tools_run, changes):
         return ["nothing was spoken on the voice channel"]
     found = []
     for problem in check_reply(turn, text) + check_claim(turn, text, tools_run, changes):
-        prefixed = Problem("spoken: " + problem)
-        prefixed.hard = problem.hard
-        found.append(prefixed)
+        # check_reply returns plain strings, check_claim returns hard() ones; keep the flag.
+        make = hard if getattr(problem, "hard", False) else Problem
+        found.append(make("spoken: " + problem))
     return found
 
 
