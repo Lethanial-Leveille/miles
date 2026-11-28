@@ -582,6 +582,20 @@ the phone, never coordinates.
 - Why a failed turn must not kill the voice loop, and why the boundary is not in `brain.py`: [BRAIN.md](BRAIN.md#failure-boundaries)
 - What broke and how it was found: [INCIDENTS.md](INCIDENTS.md)
 
+## Deploy step: the Mac's nightly backup verifier pin
+
+The Mac's pull (`scripts/backup_pull.py` in the Mac repo, launch agent `com.lethanial.miles-backup-pull`, daily at 04:40) executes a local, pinned copy of the Pi's `src/nightly_backup.py` to verify each set, and refuses to run if the file or its hash no longer matches. The pin is `~/.config/miles-evallo/backup_verifier.json` (`path` is a Mac path, `sha256` the file's hash) and the file is `~/.config/miles-evallo/nightly_backup.py`, both mode 600.
+
+**Whenever a deploy changes `src/nightly_backup.py`, add these steps to its deploy plan, after the deploy and before the next 04:40:**
+
+1. Copy the deployed file to the Mac and compare it with the Pi's: `ssh miles-pi 'sha256sum ~/miles/src/nightly_backup.py'` must equal the hash of the copy.
+2. Replace `~/.config/miles-evallo/nightly_backup.py` with it (mode 600) and set `sha256` in `backup_verifier.json` to the same hash.
+3. Run one manual pull with the launch agent's interpreter, not the system `python3` (which has no `httpx`, so the report step fails after the copy):
+   `~/PersonalProjects/miles-evallo-mac/.venv-evallo/bin/python -I ~/PersonalProjects/miles-evallo-mac/scripts/backup_pull.py`
+   Expect `<set name> verified` or `already verified`, exit 0, and a `POST /agent/jobs/report 200` in the Pi's `miles-server` journal. `pull configuration invalid` means the pin or the copy is wrong.
+
+The Pi side needs `data` and `data/backups` to be mode 700 (the code rejects group or other write), and the watchdog raises one alert a day, then clears it, if the markers or modes are wrong.
+
 ## Restore from a nightly backup
 
 Nightly sets are under `data/backups/nightly/` on the Pi and
