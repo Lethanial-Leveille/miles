@@ -105,4 +105,4 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 
 - **Note** `files/acceptance/scenarios/tasks.toml:234` The no-tool-no-claim turns, like several others, have no reply assertions, so they rely entirely on the weak first-word claim check (F1, F2). (found by the review loop at 58b9411)
 
-- **Should fix** `files/acceptance/runner.py:296` The instance starts with the app's startup jobs running on a full copy of the live data, and the database is reset and seeded only after the instance is already up. (found by the review loop at 58b9411)
+- **Note** `acceptance/runner.py` The copy is reset and seeded before the instance starts (fixed in 58b9411), so startup jobs see the seeded data. The seed runs against the live schema, before the new commit's migrations, so a commit whose migration changes a reset or seeded table's columns would fail the seed with a clear harness error (exit 2) and needs the seed rows updated. (found by the review loop at 58b9411)
