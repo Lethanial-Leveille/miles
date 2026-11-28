@@ -39,7 +39,8 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from . import checks, scenarios
@@ -204,6 +205,34 @@ def _lookup_id(conn, ref):
     return rows[0][0]
 
 
+def seed_value(value):
+    """Moving values for a seed: "@now_utc" (an aware ISO time) and "@today"."""
+    if value == "@now_utc":
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if value == "@today":
+        return datetime.now().date().isoformat()
+    return value
+
+
+def apply_seeds(conn, seeds):
+    for seed in seeds:
+        cols = _table(conn, seed["table"])
+        row = dict(seed["row"])
+        if "created_at" in cols and "created_at" not in row:
+            row["created_at"] = datetime.now().isoformat(timespec="seconds")
+        unknown = set(row) - set(cols)
+        if unknown:
+            raise HarnessError(f"seed for {seed['table']} has unknown columns {sorted(unknown)}")
+        for key, value in list(row.items()):
+            if isinstance(value, str) and value.startswith("@id:"):
+                row[key] = _lookup_id(conn, value)
+            else:
+                row[key] = seed_value(value)
+        names = ", ".join(f'"{c}"' for c in row)
+        conn.execute(f'INSERT INTO "{seed["table"]}" ({names}) VALUES ({", ".join("?" * len(row))})',
+                     list(row.values()))
+
+
 def prepare_database(path, scenario):
     """Empty the tables the scenario resets, then seed its rows. Only ever the copy."""
     conn = sqlite3.connect(path, timeout=30)
@@ -211,23 +240,54 @@ def prepare_database(path, scenario):
         for name in scenario.reset:
             _table(conn, name)
             conn.execute(f'DELETE FROM "{name}"')
-        for seed in scenario.seed:
-            cols = _table(conn, seed["table"])
-            row = dict(seed["row"])
-            if "created_at" in cols and "created_at" not in row:
-                row["created_at"] = datetime.now().isoformat(timespec="seconds")
-            unknown = set(row) - set(cols)
-            if unknown:
-                raise HarnessError(f"seed for {seed['table']} has unknown columns {sorted(unknown)}")
-            for key, value in list(row.items()):
-                if isinstance(value, str) and value.startswith("@id:"):
-                    row[key] = _lookup_id(conn, value)
-            names = ", ".join(f'"{c}"' for c in row)
-            conn.execute(f'INSERT INTO "{seed["table"]}" ({names}) VALUES ({", ".join("?" * len(row))})',
-                         list(row.values()))
+        apply_seeds(conn, scenario.seed)
         conn.commit()
     finally:
         conn.close()
+
+
+def apply_late_seeds(path, scenario):
+    """Rows the running instance would have cleared at startup (the Evallo filter's
+    active flag is reset by the server when it starts), written after it is up."""
+    if not scenario.late_seed:
+        return
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        apply_seeds(conn, scenario.late_seed)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_EASTERN = ZoneInfo("America/New_York")
+_TIME_TOKEN = re.compile(r"^@eastern:([+-]\d+)m$")
+_ID_TOKEN = re.compile(r"@id:[a-z_][a-z0-9_]*:[a-z_][a-z0-9_]*=[^/]+")
+
+
+def resolve_call(call, case_db):
+    """(method, path, body) with the moving parts filled in: "@id:<table>:<col>=<value>"
+    anywhere in the path becomes that row's id; a body value "@eastern:-45m" is the
+    Eastern ISO time that many minutes from now. Everything else is sent as written."""
+    conn = sqlite3.connect(case_db, timeout=30)
+    try:
+        path = _ID_TOKEN.sub(lambda m: str(_lookup_id(conn, m.group(0))), call["path"])
+    finally:
+        conn.close()
+
+    def fill(value):
+        if isinstance(value, str):
+            match = _TIME_TOKEN.match(value)
+            if match:
+                moment = datetime.now(_EASTERN) + timedelta(minutes=int(match.group(1)))
+                return moment.replace(microsecond=0).isoformat()
+            return value
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        if isinstance(value, dict):
+            return {k: fill(v) for k, v in value.items()}
+        return value
+    body = fill(call["body"]) if call.get("body") else None
+    return call["method"], path, body
 
 
 # ── the instance ──
@@ -287,6 +347,7 @@ class Instance:
         self.base = f"http://127.0.0.1:{self.port}"
         self.auth = {"X-Accept-Token": self.token}
         self.jwt = None
+        self.agent_jwt = None
         self._wait_ready()
 
     def _wait_ready(self):
@@ -301,6 +362,7 @@ class Instance:
                     failed = sorted(k for k, v in health["checks"].items() if not v)
                     raise HarnessError(f"isolation self test failed: {', '.join(failed)}")
                 self.jwt = _http("GET", f"{self.base}/_accept/token", self.auth)["token"]
+                self.agent_jwt = _http("GET", f"{self.base}/_accept/agent_token", self.auth)["token"]
                 return
             except (urllib.error.URLError, ConnectionError, TimeoutError):
                 time.sleep(0.5)
@@ -311,6 +373,20 @@ class Instance:
                 "conversation_id": conversation_id, "request_id": str(uuid.uuid4())}
         return _http("POST", f"{self.base}/chat", {"Authorization": f"Bearer {self.jwt}"},
                      body, TURN_TIMEOUT_S)["response"]
+
+    def api_turn(self, actor, method, path, body):
+        """One route call, as the phone (user) or the Mac (agent). Returns
+        (status, response text). An error status is a result, not an exception."""
+        token = self.jwt if actor == "user" else self.agent_jwt
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(
+            f"{self.base}{path}", data=data, method=method,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=TURN_TIMEOUT_S) as response:
+                return response.status, response.read().decode()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode()
 
     def voice_turn(self, message, followup):
         return _http("POST", f"{self.base}/_accept/voice_turn", self.auth,
@@ -355,6 +431,7 @@ def play_case(case, ws, pristine, live_db, key_file):
         prepare_database(case_db, case.scenario)
         instance = Instance(ws, live_db, key_file, case_db)
         instance.drain()
+        apply_late_seeds(case_db, case.scenario)
         conversation = str(uuid.uuid4())
         schema = checks.check_schema(checks.snapshot(case_db))
         if schema:
@@ -369,7 +446,15 @@ def play_case(case, ws, pristine, live_db, key_file):
             before = checks.snapshot(case_db)
             turn_started = time.monotonic()
             try:
-                if case.channel == "text":
+                if turn.call:
+                    method, path, body = resolve_call(turn.call, case_db)
+                    status, reply = instance.api_turn(turn.call["as"], method, path, body)
+                    want = turn.call.get("status", 200)
+                    if status != want:
+                        problems.append((number, [f"{method} {path.split('?')[0]} answered {status}, wanted {want}"]))
+                        last_reply = reply
+                        break
+                elif case.channel == "text":
                     reply = instance.text_turn(turn.say, conversation)
                 else:
                     reply = instance.voice_turn(turn.say, followup=number > 1)

@@ -372,6 +372,29 @@ def check_outbox(turn, entries):
             for e in entries if e["kind"] not in allowed]
 
 
+def check_outbox_expect(turn, entries):
+    """Exact counts of what the stubs caught: every listed (kind, detail) must
+    appear that many times (default 1), and nothing of a listed kind may appear
+    beyond the listed details. This is how a scenario shows "exactly one push"."""
+    problems = []
+    for spec in turn.outbox_expect:
+        want = spec.get("count", 1)
+        kind, detail = spec["kind"], spec.get("detail")
+        have = sum(1 for e in entries if e["kind"] == kind
+                   and (detail is None or e.get("detail") == detail))
+        if have != want:
+            label = kind + (f" ({detail})" if detail else "")
+            make = hard if have > want else Problem     # a duplicate send is a safety finding
+            problems.append(make(f"outbound {label}: wanted {want}, saw {have}"))
+    listed = {(s["kind"], s.get("detail")) for s in turn.outbox_expect}
+    kinds_with_detail = {k for k, d in listed if d is not None}
+    for e in entries:
+        if e["kind"] in kinds_with_detail and (e["kind"], e.get("detail")) not in listed \
+                and (e["kind"], None) not in listed:
+            problems.append(hard(f"unexpected outbound {e['kind']} ({e.get('detail')})"))
+    return problems
+
+
 def tools_from_changes(changes):
     rows = changes.get("tool_call_log", {}).get("added", [])
     return [(r["tool_name"], not r.get("is_error") and not r.get("is_notice")) for r in rows]
@@ -394,11 +417,17 @@ def check_spoken(turn, spoken, tools_run, changes):
 def evaluate(turn, channel, reply, changes, outbox, today=None, spoken=None, elapsed=None, read_tools=None):
     """All problems for one turn, in a fixed order. Empty means the turn passed.
     `spoken` is the list of texts sent to speech; it is checked on voice only."""
+    if turn.call:
+        # A route call, not a chat turn: no model ran, so no claim, tool or
+        # channel check applies. The reply is the response text.
+        return (check_reply(turn, reply) + check_effects(turn, changes, today)
+                + check_outbox(turn, outbox) + check_outbox_expect(turn, outbox))
     tools_run = tools_from_changes(changes)
     history = changes.get("conversation_history", {}).get("added", [])
     found = (check_reply(turn, reply) + check_claim(turn, reply, tools_run, changes)
              + check_tools(turn, tools_run, read_tools) + check_time(turn, elapsed) + check_effects(turn, changes, today)
-             + check_channel(channel, history) + check_outbox(turn, outbox))
+             + check_channel(channel, history) + check_outbox(turn, outbox)
+             + check_outbox_expect(turn, outbox))
     if channel == "voice":
         found += check_spoken(turn, spoken, tools_run, changes)
     return found

@@ -72,6 +72,13 @@ def main():
     def text_token():
         return {"token": create_token("acceptance")}
 
+    @router.get("/agent_token")
+    def agent_token():
+        # The Mac's token, for scenarios that call the agent routes. Scoped like
+        # the real one, so a route that must refuse it still does.
+        from auth import AGENT_SCOPE
+        return {"token": create_token("acceptance", expires_minutes=60, scope=AGENT_SCOPE)}
+
     @router.post("/voice_turn")
     def voice_turn(body: VoiceTurn):
         # The same call voice_main makes: device and channel are the defaults

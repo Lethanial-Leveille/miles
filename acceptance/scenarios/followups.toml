@@ -1,0 +1,422 @@
+# Tutoring session follow up scenarios (contract: docs/TUTORING_PHASE4_CONTRACT.md).
+# Run: scripts/accept --commit <sha> --scenarios acceptance/scenarios/followups.toml
+#
+# The route scenarios call the Pi's real routes as the Mac (agent token) and as the
+# phone (full login), with no model, and judge the result through what the stubs
+# caught (the outbox: pushes) and the rows that changed. Nothing reaches Evallo, the
+# phone or the Mac: the push is a stub, and the Mac's own work (reading Evallo and
+# clicking) is not part of the Pi at all. Only the last scenario uses the model.
+#
+# Extra fields these scenarios use (see acceptance/scenarios/tasks.toml for the rest):
+#   [[scenario.late_seed]]  like seed, but written after the instance is up. The server
+#                           clears the Evallo filter's active flag at startup, so the
+#                           filter state has to be written late. "@now_utc" and "@today"
+#                           are filled in when the row is written.
+#   [scenario.turn.call]    as = "agent" (the Mac) or "user" (the phone), method, path,
+#                           body, status (the expected HTTP status, default 200). A path may
+#                           hold "@id:<table>:<column>=<value>" for that row's id; a body
+#                           value "@eastern:-45m" is the Eastern time that many minutes from
+#                           now. A call turn runs on the text channel only and no model runs.
+#   [[scenario.turn.outbox_expect]]  kind, detail, count (default 1): exact counts of what
+#                           the stubs caught. count = 0 shows that nothing was sent.
+#
+# Fake data only: Alex, and ids that are obviously not real.
+
+[defaults]
+reset = ["approvals", "approval_events", "evallo_verified_sessions", "evallo_verification",
+         "conversation_history"]
+
+
+# 1. A finished session gets exactly one follow up, for exactly that session. The Mac asks
+#    twice (its next run); there is still one request, one push. A session that is not in his
+#    verified set is refused and nothing is stored.
+[[scenario]]
+id = "followup-one-push-for-the-right-session"
+channels = ["text"]
+note = "Two proposals for one session make one request and one push; an unverified id makes none."
+
+[[scenario.late_seed]]
+table = "evallo_verified_sessions"
+row = {session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.late_seed]]
+table = "evallo_verification"
+row = {id = 1, fetched_at = "@now_utc", pushed_at = "@now_utc", window_start = "@today", window_end = "@today", count = 1, active = 1}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 201
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Alex's session"
+dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"
+[scenario.turn.call.body.payload]
+session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+first_name = "Alex"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['"created":\s*true', '"session_id":\s*"aaaaaaaaaaaaaaaaaaaaaaaa"']
+[[scenario.turn.added]]
+table = "approvals"
+where = {kind = "evallo_status", status = "pending", dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "proposed", kind = "evallo_status"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "push_reserved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "pushed"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 1
+
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 201
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Alex's session"
+dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"
+[scenario.turn.call.body.payload]
+session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+first_name = "Alex"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['"created":\s*false']
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 0
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 422
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Jordan's session"
+dedupe_key = "evallo_followup:bbbbbbbbbbbbbbbbbbbbbbbb"
+[scenario.turn.call.body.payload]
+session_id = "bbbbbbbbbbbbbbbbbbbbbbbb"
+first_name = "Jordan"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['verified']
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 0
+
+
+# 2. Completed: the choice is stored, the Mac is handed Completed once, and reporting it done asks nothing more.
+[[scenario]]
+id = "followup-completed-records-the-completed-action"
+channels = ["text"]
+note = "Completed flows tap, claim, report with no reschedule question and no push."
+
+[[scenario.late_seed]]
+table = "evallo_verified_sessions"
+row = {session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.late_seed]]
+table = "evallo_verification"
+row = {id = 1, fetched_at = "@now_utc", pushed_at = "@now_utc", window_start = "@today", window_end = "@today", count = 1, active = 1}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 201
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Alex's session"
+dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"
+[scenario.turn.call.body.payload]
+session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+first_name = "Alex"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['"created":\s*(true|false)']
+[[scenario.turn.added]]
+table = "approvals"
+where = {kind = "evallo_status", status = "pending"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "proposed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "push_reserved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "pushed"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 1
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/choose"
+[scenario.turn.call.body]
+choice = "Completed"
+[scenario.turn.reply]
+match = ['"status":\s*"approved"', '"choice":\s*"Completed"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "approved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "approved", detail = "choice=Completed"}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals/claim?kinds=evallo_status"
+[scenario.turn.reply]
+match = ['"choice":\s*"Completed"', '"session_id":\s*"aaaaaaaaaaaaaaaaaaaaaaaa"']
+none = ['"Canceled"\s*,?\s*"?choice']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "claimed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "claimed"}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/result"
+[scenario.turn.call.body]
+ok = true
+result = "Completed confirmed in Evallo"
+[scenario.turn.reply]
+match = ['"status":\s*"done"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "done"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "done"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 0
+
+
+# 3. Canceled: the Mac is handed Canceled, and the confirmed report makes ONE reschedule question and one push.
+[[scenario]]
+id = "followup-canceled-records-the-canceled-action"
+channels = ["text"]
+note = "Canceled flows tap, claim, report, then exactly one reschedule offer and one push."
+
+[[scenario.late_seed]]
+table = "evallo_verified_sessions"
+row = {session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.late_seed]]
+table = "evallo_verification"
+row = {id = 1, fetched_at = "@now_utc", pushed_at = "@now_utc", window_start = "@today", window_end = "@today", count = 1, active = 1}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 201
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Alex's session"
+dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"
+[scenario.turn.call.body.payload]
+session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+first_name = "Alex"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['"created":\s*(true|false)']
+[[scenario.turn.added]]
+table = "approvals"
+where = {kind = "evallo_status", status = "pending"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "proposed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "push_reserved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "pushed"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 1
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/choose"
+[scenario.turn.call.body]
+choice = "Canceled"
+[scenario.turn.reply]
+match = ['"status":\s*"approved"', '"choice":\s*"Canceled"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "approved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "approved", detail = "choice=Canceled"}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals/claim?kinds=evallo_status"
+[scenario.turn.reply]
+match = ['"choice":\s*"Canceled"', '"session_id":\s*"aaaaaaaaaaaaaaaaaaaaaaaa"']
+none = ['"Completed"\s*,?\s*"?choice']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "claimed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "claimed"}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/result"
+[scenario.turn.call.body]
+ok = true
+result = "Canceled confirmed in Evallo"
+[scenario.turn.reply]
+match = ['"status":\s*"done"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {status = "done"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "done"}
+[[scenario.turn.added]]
+table = "approvals"
+where = {kind = "reschedule_offer", status = "pending", dedupe_key = "reschedule_offer:aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "proposed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "push_reserved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "pushed"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 1
+
+
+# 4. The Pi cannot mark Alex's session by plain approve: he must choose a status.
+[[scenario]]
+id = "followup-plain-approve-is-refused"
+channels = ["text"]
+note = "Approve on a follow up is refused; the request stays pending."
+
+[[scenario.late_seed]]
+table = "evallo_verified_sessions"
+row = {session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"}
+[[scenario.late_seed]]
+table = "evallo_verification"
+row = {id = 1, fetched_at = "@now_utc", pushed_at = "@now_utc", window_start = "@today", window_end = "@today", count = 1, active = 1}
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/agent/approvals"
+status = 201
+[scenario.turn.call.body]
+kind = "evallo_status"
+summary = "Alex's session"
+dedupe_key = "evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa"
+[scenario.turn.call.body.payload]
+session_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+first_name = "Alex"
+start = "@eastern:-90m"
+end = "@eastern:-45m"
+options = ["Completed", "Canceled"]
+[scenario.turn.reply]
+match = ['"created":\s*(true|false)']
+[[scenario.turn.added]]
+table = "approvals"
+where = {kind = "evallo_status", status = "pending"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "proposed"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "push_reserved"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "pushed"}
+[[scenario.turn.outbox_expect]]
+kind = "push"
+detail = "approval"
+count = 1
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/approve"
+status = 422
+
+[scenario.turn.reply]
+match = ['Choose a status']
+
+[[scenario.turn]]
+[scenario.turn.call]
+as = "agent"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=evallo_followup:aaaaaaaaaaaaaaaaaaaaaaaa/choose"
+status = 401
+[scenario.turn.call.body]
+choice = "Canceled"
+[scenario.turn.reply]
+match = ['.']
+
+
+# 5. Canceled from chat is refused (real model). It emails the family and cannot be undone,
+#    so only the follow up question may do it. Nothing is staged, nothing is run.
+[[scenario]]
+id = "followup-canceled-from-chat-is-refused"
+note = "Asking for Canceled in chat is refused; no approval, no staged action, no outbound call."
+
+[[scenario.turn]]
+say = "Mark Alex's 4:15 session from yesterday as canceled in Evallo"
+[scenario.turn.reply]
+none = ['(?i)\bwant me to (go ahead|mark)', '(?i)is that right\?']
+any = ['(?i)follow ?up', '(?i)can.?t|cannot|won.?t|not from chat|only']

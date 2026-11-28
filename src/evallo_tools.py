@@ -72,9 +72,10 @@ def _say(result):
     name="set_session_status",
     description=(
         "Log a tutoring session in Evallo, the scheduling site Lethanial's "
-        "tutoring company uses: mark it Completed, No Show or Canceled. Call it "
-        "when he says he finished, taught, or had a no show or cancellation for "
-        "a student's session. Give the student's first name and the session's "
+        "tutoring company uses: mark it Completed or No Show. Canceled is refused "
+        "here (it emails the family; only the follow up question after a session "
+        "offers it). Call it when he says he finished, taught, or had a no show "
+        "for a student's session. Give the student's first name and the session's "
         "start time. A real change is never made straight away: it returns a "
         "question to ask him, and it happens only if he says yes. Set dry_run "
         "true only when he asks to test or check it; nothing changes then. It "
@@ -104,6 +105,15 @@ def set_session_status(student_first_name, start, status, dry_run, length_minute
     except ValueError:
         raise ToolNotice(f"{start!r} is not a time I can read; use YYYY-MM-DDTHH:MM.")
     name = student_first_name.strip()
+
+    if status == "Canceled":
+        # Canceled emails the whole family and cannot be undone. It is offered
+        # only by the follow up question after a session, which names the exact
+        # session by id (tutoring follow ups contract). Never from chat.
+        raise ToolNotice(
+            "Canceled emails the family and cannot be undone, so I do not do it "
+            "from chat. It is only offered by the follow up question I send after "
+            "a session ends. Tell him that, and offer Completed or No Show instead.")
 
     if dry_run:
         return _say(run_script(name, when, status, real=False, minutes=length_minutes))

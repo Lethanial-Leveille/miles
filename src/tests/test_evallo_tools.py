@@ -58,3 +58,14 @@ def test_his_no_runs_nothing(calls):
     pending_action.begin_turn()
     assert pending_action.resolve(False).startswith("Cancelled")
     assert calls == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_canceled_is_refused_from_chat_and_never_staged(calls, dry_run):
+    """Canceled emails the family and cannot be undone; only the follow up
+    question offers it. From chat it is refused before anything is run or staged."""
+    from tools import ToolNotice
+    with pytest.raises(ToolNotice, match="only offered by the follow up"):
+        evallo_tools.set_session_status("Alex", "2026-11-23T16:15", "Canceled", dry_run)
+    assert calls == []
+    assert pending_action._pending is None

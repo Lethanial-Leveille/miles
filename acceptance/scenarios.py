@@ -22,10 +22,13 @@ from pathlib import Path
 
 CHANNELS = ("text", "voice")
 
-TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard", "known_false_claim",
-             "max_seconds"}
+TURN_KEYS = {"say", "call", "reply", "added", "changed", "removed", "tools", "outbox",
+             "outbox_expect", "claim_guard", "known_false_claim", "max_seconds"}
+CALL_KEYS = {"as", "method", "path", "body", "status"}
+CALL_ACTORS = ("user", "agent")
+EXPECT_KEYS = {"kind", "detail", "count"}
 REPLY_KEYS = {"match", "any", "none"}
-SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit", "wait_warm"}
+SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "late_seed", "turn", "known_limit", "wait_warm"}
 EFFECT_KEYS = {"table", "where", "set", "count", "optional"}
 TOOLS_KEYS = {"called", "absent", "read_only"}
 OUTBOX_KINDS = {"push", "calendar_blocked", "blocked_connect", "blocked_dns",
@@ -38,7 +41,9 @@ class ScenarioError(Exception):
 
 @dataclass
 class Turn:
-    say: str
+    say: str = ""
+    call: dict = field(default_factory=dict)       # a deterministic route call instead of a chat turn
+    outbox_expect: list = field(default_factory=list)   # exact counts of stubbed outbound entries
     match: list = field(default_factory=list)
     any: list = field(default_factory=list)
     none: list = field(default_factory=list)
@@ -62,6 +67,7 @@ class Scenario:
     reset: list
     seed: list
     turns: list
+    late_seed: list = field(default_factory=list)  # applied after the instance started
     known_limit: str = ""      # non empty: a recorded KNOWN_LIMITS gap; reported, not counted in the exit code
     wait_warm: bool = False    # start the first turn only once the server has warmed its embedding model
 
@@ -124,19 +130,42 @@ def _turn(where, raw):
     unknown = set(raw) - TURN_KEYS
     if unknown:
         raise ScenarioError(f"{where}: unknown keys {sorted(unknown)}")
-    if not isinstance(raw.get("say"), str) or not raw["say"].strip():
+    call = raw.get("call")
+    if call is not None:
+        if "say" in raw:
+            raise ScenarioError(f"{where}: a turn has say or call, not both")
+        if not isinstance(call, dict) or set(call) - CALL_KEYS or not {"as", "method", "path"} <= set(call):
+            raise ScenarioError(f"{where}.call: needs as, method, path; allows only {sorted(CALL_KEYS)}")
+        if call["as"] not in CALL_ACTORS:
+            raise ScenarioError(f"{where}.call.as: one of {CALL_ACTORS}")
+        if call["method"] not in ("GET", "POST") or not str(call["path"]).startswith("/"):
+            raise ScenarioError(f"{where}.call: method GET or POST, path starting with /")
+        if call["path"].startswith("/_accept"):
+            raise ScenarioError(f"{where}.call: the harness routes are not scenario targets")
+        if not isinstance(call.get("body", {}), dict):
+            raise ScenarioError(f"{where}.call.body: must be a table")
+        if not isinstance(call.get("status", 200), int):
+            raise ScenarioError(f"{where}.call.status: must be a whole number")
+    elif not isinstance(raw.get("say"), str) or not raw["say"].strip():
         raise ScenarioError(f"{where}: say is required")
+    expect = raw.get("outbox_expect", [])
+    for i, item in enumerate(expect):
+        if set(item) - EXPECT_KEYS or "kind" not in item or item["kind"] not in OUTBOX_KINDS \
+                or not isinstance(item.get("count", 1), int) or item.get("count", 1) < 0:
+            raise ScenarioError(f"{where}.outbox_expect[{i}]: kind, optional detail, count (whole number)")
     reply = raw.get("reply", {})
     if set(reply) - REPLY_KEYS:
         raise ScenarioError(f"{where}.reply: allows only {sorted(REPLY_KEYS)}")
     tools = raw.get("tools", {})
     if set(tools) - TOOLS_KEYS:
         raise ScenarioError(f"{where}.tools: allows only {sorted(TOOLS_KEYS)}")
-    outbox = raw.get("outbox", [])
+    outbox = list(raw.get("outbox", [])) + [e["kind"] for e in expect]
     if set(outbox) - OUTBOX_KINDS:
         raise ScenarioError(f"{where}.outbox: unknown kinds {sorted(set(outbox) - OUTBOX_KINDS)}")
     return Turn(
-        say=raw["say"],
+        say=raw.get("say", ""),
+        call=dict(call) if call else {},
+        outbox_expect=list(expect),
         match=_regexes(f"{where}.reply.match", reply.get("match", [])),
         any=_regexes(f"{where}.reply.any", reply.get("any", [])),
         none=_regexes(f"{where}.reply.none", reply.get("none", [])),
@@ -178,9 +207,11 @@ def load(path):
         turns = raw.get("turn", [])
         if not turns:
             raise ScenarioError(f"{sid}: needs at least one turn")
-        for row in raw.get("seed", []):
+        for row in list(raw.get("seed", [])) + list(raw.get("late_seed", [])):
             if set(row) != {"table", "row"} or not isinstance(row["row"], dict):
                 raise ScenarioError(f"{sid}: each seed is {{table, row}}")
+        if any("call" in t for t in turns) and list(channels) != ["text"]:
+            raise ScenarioError(f"{sid}: a scenario with route calls runs on the text channel only")
         known = raw.get("known_limit", "")
         if known is True:
             known = "known limit"
@@ -192,6 +223,7 @@ def load(path):
             id=sid, channels=list(channels), note=raw.get("note", ""), known_limit=known,
             reset=list(raw.get("reset", default_reset)), seed=list(raw.get("seed", [])),
             wait_warm=bool(raw.get("wait_warm", False)),
+            late_seed=list(raw.get("late_seed", [])),
             turns=[_turn(f"{sid}.turn[{i}]", t) for i, t in enumerate(turns)]))
     if not scenarios:
         raise ScenarioError(f"{path}: no scenarios")
