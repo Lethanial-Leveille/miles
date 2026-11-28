@@ -97,3 +97,11 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 - **Note** `files/src/tests/test_intent_task_context.py:81` The tests cover only how the prompt is built. Nothing covers the target-copy refusal in F1, the bare-stop archive in F2, or what happens past the cap in F3. (found by the review loop at f51e726)
 
 - **Decision** `src/task_intent.py` BARE STOP (owner's rule, kept Nov 28 2026). A bare "stop reading" on a daily task archives it, because "stop" is one of the clear stop words in the approved contract (a bare "cancel" asks). Now that the intent step is told his task titles, more everyday sentences that start with stop or cancel reach a task. The loop's reviewer asked whether a bare stop should ask "Skip today or stop it for good?" like a bare cancel. That would change the approved rule, so it stays as is until he says otherwise.
+
+- **Note** `files/src/voice_action_safety.py:129` At the 240-character cap the gate judges an unfinished sentence and can release it to the screen. The end-of-turn check then judges the whole sentence and can reset it, so the screen shows text and then swaps it for 'Nothing was changed.' (found by the review loop at a35bc0e)
+
+- **Note** `files/src/sessions.py:192` public() now runs a task query for every session it lists, so the session list does one extra query per session, including long-closed ones. (found by the review loop at a35bc0e)
+
+- **Note** `files/src/actions.py:284` Distance results (place name plus miles to one decimal) go into the tool log, and a few of them together reveal roughly where he was, even though no coordinates are stored. (found by the review loop at a35bc0e)
+
+- **Should fix** `files/src/voice_action_safety.py:138` The new negation check on _BARE_DONE and _SET_CLAIM looks at the whole clause before the match, so a polite lead-in with 'no' or 'n't' and no comma before 'done' or 'all set' now hides a false claim that the old code caught. (found by the review loop at a35bc0e)
