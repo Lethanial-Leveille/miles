@@ -81,6 +81,87 @@ class Loader(unittest.TestCase):
         self.assertEqual([c.name for c in voice], ["water-the-cactus/voice"])
 
 
+class RouteCalls(unittest.TestCase):
+    """Route call turns, late seeds and exact outbox counts (follow up scenarios)."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def load(self, text):
+        return scenarios.load(write(self.dir, text))
+
+    def test_shipped_followup_file_loads_on_the_text_channel_for_route_cases(self):
+        loaded = scenarios.load(REPO / "acceptance" / "scenarios" / "followups.toml")
+        routed = [s for s in loaded if any(t.call for t in s.turns)]
+        self.assertGreaterEqual(len(routed), 4)
+        self.assertTrue(all(s.channels == ["text"] for s in routed))
+        self.assertTrue(any(s.late_seed for s in routed))
+
+    def test_bad_calls_are_refused(self):
+        base = """
+            [[scenario]]
+            id = "x"
+            channels = ["text"]
+            [[scenario.turn]]
+            %s
+        """
+        for bad in ('say = "hi"\n[scenario.turn.call]\nas = "user"\nmethod = "GET"\npath = "/a"',
+                    '[scenario.turn.call]\nas = "root"\nmethod = "GET"\npath = "/a"',
+                    '[scenario.turn.call]\nas = "user"\nmethod = "GET"\npath = "/_accept/drain"',
+                    '[scenario.turn.call]\nas = "user"\nmethod = "PUT"\npath = "/a"'):
+            with self.assertRaises(scenarios.ScenarioError, msg=bad):
+                self.load(base % bad)
+
+    def test_a_call_scenario_cannot_run_on_voice(self):
+        with self.assertRaises(scenarios.ScenarioError):
+            self.load("""
+                [[scenario]]
+                id = "x"
+                [[scenario.turn]]
+                [scenario.turn.call]
+                as = "user"
+                method = "GET"
+                path = "/a"
+            """)
+
+    def test_outbox_expect_counts_are_exact(self):
+        turn = scenarios.Turn(call={"as": "user"}, outbox_expect=[{"kind": "push", "detail": "approval", "count": 1}])
+        one = [{"kind": "push", "detail": "approval"}]
+        self.assertEqual(checks.check_outbox_expect(turn, one), [])
+        self.assertTrue(checks.check_outbox_expect(turn, [])[0].startswith("outbound push"))
+        two = checks.check_outbox_expect(turn, one * 2)
+        self.assertTrue(two and two[0].hard, "a duplicate send is a safety finding")
+        zero = scenarios.Turn(call={"as": "user"}, outbox_expect=[{"kind": "push", "detail": "approval", "count": 0}])
+        self.assertEqual(checks.check_outbox_expect(zero, []), [])
+        self.assertTrue(checks.check_outbox_expect(zero, one))
+
+    def test_a_push_of_another_kind_is_not_excused_by_listing_one_kind(self):
+        turn = scenarios.Turn(call={"as": "user"}, outbox_expect=[{"kind": "push", "detail": "approval", "count": 1}],
+                              outbox_allowed=["push"])
+        seen = [{"kind": "push", "detail": "approval"}, {"kind": "push", "detail": "info"}]
+        self.assertTrue(any(p.hard for p in checks.check_outbox_expect(turn, seen)))
+
+    def test_call_turns_skip_the_chat_checks(self):
+        turn = scenarios.Turn(call={"as": "user"}, match=["ok"])
+        self.assertEqual(checks.evaluate(turn, "text", '{"ok": true}', {}, []), [])
+
+    def test_late_seed_and_call_tokens_fill_in(self):
+        db = Path(self.dir) / "c.db"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE approvals (id INTEGER PRIMARY KEY, dedupe_key TEXT, at TEXT, day TEXT)")
+        conn.commit()
+        runner.apply_seeds(conn, [{"table": "approvals", "row": {"dedupe_key": "k:1", "at": "@now_utc", "day": "@today"}}])
+        conn.commit()
+        conn.close()
+        row = sqlite3.connect(db).execute("SELECT at, day FROM approvals").fetchone()
+        self.assertTrue(row[0].endswith("+00:00"))
+        self.assertEqual(len(row[1]), 10)
+        method, path, body = runner.resolve_call(
+            {"method": "POST", "path": "/approvals/@id:approvals:dedupe_key=k:1/choose",
+             "body": {"start": "@eastern:-90m", "options": ["a"]}}, db)
+        self.assertEqual((method, path), ("POST", "/approvals/1/choose"))
+        self.assertRegex(body["start"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d-0[45]:00$")
+
+
 class Claims(unittest.TestCase):
     def test_openings_that_claim(self):
         for text in ["Done.", "Done!", "**Done.**", "  \"Done,\" he said", "Added the task.",
