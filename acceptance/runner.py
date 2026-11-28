@@ -361,7 +361,9 @@ def play_case(case, ws, pristine, live_db, key_file):
             raise HarnessError("the database copy does not fit the checks: " + "; ".join(schema))
         read_tools = instance.read_tools() if any(t.tools_read_only for t in case.scenario.turns) else None
         if case.scenario.wait_warm:
-            instance.wait_warm()
+            if not instance.wait_warm():
+                problems.append((1, [checks.hard("the instance never finished its warm-up")]))
+                return problems, last_reply, played
             instance.drain()
         for number, turn in enumerate(case.scenario.turns, 1):
             before = checks.snapshot(case_db)

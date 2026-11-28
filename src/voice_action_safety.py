@@ -169,6 +169,10 @@ def claim_state(text, final=False):
     return "claim" if claims_action(text) else "clear"
 
 
+# CONTROL tools that only end or skip a turn, so a read only turn keeps them.
+READ_ONLY_CONTROL = frozenset({"dismiss", "ignore", "stop"})
+
+
 class ClaimGate:
     """Holds the start of a reply only until its first sentence shows whether it
     claims a change. A claim opening ("Stopped ...") is decided at its first
@@ -363,14 +367,15 @@ class TurnSafety:
         check missed has no way to change anything."""
         if self.gate is None:
             return schemas
-        # A read only turn is offered READ tools and nothing else, timers included.
+        # A read only turn is offered READ tools and the CONTROL tools that change no
+        # state (so a question not meant for Nova can still be ignored), nothing else.
         read_only = getattr(self.gate, "read_only", False)
         kept = []
         for schema in schemas:
             name = schema["name"]
             permission = registry.get(name).permission if name in registry else None
             if (permission is None or permission is Permission.READ
-                    or (permission is Permission.CONTROL and not read_only)
+                    or (permission is Permission.CONTROL and (not read_only or name in READ_ONLY_CONTROL))
                     or self.gate.offers(name)):
                 kept.append(schema)
         return kept
@@ -399,7 +404,8 @@ class TurnSafety:
             elif not _valid_args(spec, block.input):
                 refusals[index] = REFUSED
             elif (self.gate is not None and getattr(self.gate, "read_only", False)
-                  and spec.permission is not Permission.READ):
+                  and spec.permission is not Permission.READ
+                  and not (spec.permission is Permission.CONTROL and block.name in READ_ONLY_CONTROL)):
                 # Also enforced here, in every round: a model that names a tool it was
                 # never shown, or one the history made familiar, still changes nothing.
                 refusals[index] = NOT_ASKED

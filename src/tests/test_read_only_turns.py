@@ -75,7 +75,7 @@ def test_a_read_is_offered_no_tool_above_read_including_timers(turn, text, devic
     asyncio.run(turn.run(text, [], intent=Intent("no_change"), device=device, channel=channel))
     names = _offered_names(turn)
     assert names, "the read tools are still offered"
-    assert _above_read(names) == set(), sorted(_above_read(names))
+    assert _above_read(names) <= {"dismiss", "ignore", "stop"}, sorted(_above_read(names))
     assert not names & {"set_timer", "set_reminder", "cancel_reminder", "remember", "list_add", "task_add"}
 
 

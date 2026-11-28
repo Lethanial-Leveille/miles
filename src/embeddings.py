@@ -23,6 +23,7 @@ exist at this size.
 """
 
 import sqlite3
+import threading
 
 import numpy as np
 
@@ -31,6 +32,7 @@ from runtime_profile import headless, refuse_live
 from config import EMBEDDING_MODEL
 
 _model = None
+_model_lock = threading.Lock()
 
 
 def _db(db_path):
@@ -54,8 +56,10 @@ def get_model():
     refuse_live("Model download")
     global _model
     if _model is None:
-        from sentence_transformers import SentenceTransformer
-        _model = SentenceTransformer(EMBEDDING_MODEL)
+        with _model_lock:                    # a request waits for the warm-up's load, not a second one
+            if _model is None:
+                from sentence_transformers import SentenceTransformer
+                _model = SentenceTransformer(EMBEDDING_MODEL)
     return _model
 
 
