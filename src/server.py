@@ -892,12 +892,17 @@ def get_agent_user(credentials: HTTPAuthorizationCredentials = Depends(_bearer))
 
 
 class ApprovalProposal(BaseModel):
-    kind: Literal["imessage", "evallo_reschedule"]
+    # The agent may propose evallo_status; reschedule_offer is the Pi's own.
+    kind: Literal["imessage", "evallo_reschedule", "evallo_status"]
     summary: str = Field(min_length=1, max_length=500)
     text: Optional[str] = Field(default=None, max_length=approvals.MAX_TEXT_CHARS)
     chat_name: Optional[str] = Field(default=None, max_length=200)
     payload: dict = Field(default_factory=dict)
     dedupe_key: Optional[str] = Field(default=None, max_length=200)
+
+
+class ApprovalChoice(BaseModel):
+    choice: str = Field(min_length=1, max_length=40)
 
 
 class ApprovalResult(BaseModel):
@@ -959,6 +964,15 @@ def skip_request(approval_id: int, user: str = Depends(get_current_user)):
         raise _approval_http(exc)
 
 
+@app.post("/approvals/{approval_id}/choose")
+def choose_request(approval_id: int, body: ApprovalChoice, user: str = Depends(get_current_user)):
+    # Full login only (get_current_user): the agent token is refused.
+    try:
+        return approvals.choose(approval_id, body.choice)
+    except approvals.ApprovalError as exc:
+        raise _approval_http(exc)
+
+
 @app.post("/agent/approvals", status_code=201)
 def agent_propose(body: ApprovalProposal, user: str = Depends(get_agent_user)):
     try:
@@ -966,7 +980,8 @@ def agent_propose(body: ApprovalProposal, user: str = Depends(get_agent_user)):
                                          body.payload, body.dedupe_key)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    pushed = approvals.notify_new(row) if created else 0
+    # A follow up that exists but never had a push accepted is sent again.
+    pushed = approvals.notify_new(row) if created or approvals.needs_push(row) else 0
     return {"approval": row, "created": created, "pushed": pushed}
 
 
@@ -981,9 +996,14 @@ def agent_claim(kinds: Optional[str] = None, user: str = Depends(get_agent_user)
 @app.post("/agent/approvals/{approval_id}/result")
 def agent_result(approval_id: int, body: ApprovalResult, user: str = Depends(get_agent_user)):
     try:
-        return {"status": approvals.report(approval_id, body.ok, body.result)}
+        status = approvals.report(approval_id, body.ok, body.result)
     except approvals.ApprovalError as exc:
         raise _approval_http(exc)
+    # A confirmed Canceled makes one "Want to reschedule?" request; send it now.
+    offer = approvals.offer_for(approval_id) if body.ok else None
+    if offer:
+        approvals.notify_new(offer)
+    return {"status": status}
 
 
 @app.post("/agent/notify")
@@ -998,11 +1018,11 @@ def agent_notify(body: AgentNote, user: str = Depends(get_agent_user)):
 
 
 class Heartbeat(BaseModel):
-    source: Literal["poll", "draft", "summaries", "login_check", "retry"]
+    source: Literal["poll", "draft", "summaries", "login_check", "retry", "followup"]
 
 
 class JobReport(BaseModel):
-    job: Literal["draft", "summaries", "evallo_sessions", "backup_pull"]
+    job: Literal["draft", "summaries", "evallo_sessions", "session_followups", "backup_pull"]
     day: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     ok: bool
     detail: str = Field(default="", max_length=2000)

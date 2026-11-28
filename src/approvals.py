@@ -27,16 +27,29 @@ import json
 import os
 import re
 import sqlite3
+from zoneinfo import ZoneInfo
 
 from runtime_profile import headless
 from datetime import datetime, timedelta, timezone
 
 import database
+import evallo_filter
 
 TTL = timedelta(hours=2)
+NY = ZoneInfo("America/New_York")
 # Stage D sends texts; Stage E adds the reschedule. Sessions are on one fixed
 # Zoom link, so nothing adds meeting links to Evallo any more.
-KINDS = {"imessage", "evallo_reschedule"}
+# evallo_status: "How did Alex's session go?" (tutoring follow ups). The Mac
+# marks it in Evallo after he chooses. reschedule_offer is made by the Pi alone
+# after a confirmed Canceled and is never claimed by the Mac.
+KINDS = {"imessage", "evallo_reschedule", "evallo_status", "reschedule_offer"}
+# Kinds with buttons that choose (choose()), not a plain Approve.
+CHOICE_KINDS = {"evallo_status", "reschedule_offer"}
+# What the Mac may propose. reschedule_offer is Pi only.
+AGENT_KINDS = {"imessage", "evallo_reschedule", "evallo_status"}
+STATUS_OPTIONS = ["Completed", "Canceled"]
+OFFER_OPTIONS = ["Yes", "No"]
+_FIRST_NAME = re.compile(r"^[^\W\d_](?:[^\W\d_]|['\u2019.-]){0,39}\Z")
 MAX_TEXT_CHARS = 400
 
 PENDING, APPROVED, SKIPPED, EXPIRED, CLAIMED, DONE, FAILED = (
@@ -143,32 +156,114 @@ def _public(row):
     return d
 
 
+def check_status_payload(payload, dedupe_key, now):
+    """Validate an evallo_status proposal. Raises ValueError with the reason.
+    The id must be one of his verified sessions and the filter must be active:
+    after a Pi restart the filter is off until the Mac pushes again, so a
+    proposal then is refused and the Mac simply tries on its next run."""
+    payload = payload or {}
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not evallo_filter.SESSION_ID.match(sid):
+        raise ValueError("session_id must be 24 lowercase hex characters.")
+    if dedupe_key != f"evallo_followup:{sid}":
+        raise ValueError("dedupe_key must be evallo_followup:<session id>.")
+    first = payload.get("first_name")
+    if not isinstance(first, str) or not _FIRST_NAME.match(first):
+        raise ValueError("first_name must be a first name only.")
+    if payload.get("options") != STATUS_OPTIONS:
+        raise ValueError(f"options must be exactly {STATUS_OPTIONS}.")
+    moments = []
+    for key in ("start", "end"):
+        try:
+            moment = datetime.fromisoformat(payload.get(key))
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be an Eastern ISO time.") from None
+        if moment.tzinfo is None or moment.utcoffset() != moment.astimezone(NY).utcoffset():
+            raise ValueError(f"{key} must be an Eastern ISO time.")
+        moments.append(moment)
+    if moments[1] <= moments[0]:
+        raise ValueError("The session must end after it starts.")
+    state = evallo_filter.load_state()
+    if state.outcome(now) != "active":
+        raise ValueError("The Evallo filter is not active, so no session can be verified yet.")
+    if sid not in state.ids:
+        raise ValueError("That session is not in his verified set.")
+
+
 def propose(kind, summary, text, chat_name, payload=None, dedupe_key=None, now=None):
     """Store a request. Returns (row, created). A repeat of a dedupe_key returns
     the existing row, whatever became of it, so a Skip, an expiry or a rerun of
-    the nightly job never re-asks about the same thing."""
+    the nightly job never re-asks about the same thing. Two proposals racing on
+    one key are caught by the unique index and return the winner's row."""
     if kind not in KINDS:
         raise ValueError(f"Unknown kind {kind!r}.")
+    now = _now(now)
     if kind == "imessage":
         text = check_text(text)
         if (payload or {}).get("parts") is not None:
             check_parts(text, payload["parts"])
-    now = _now(now)
+    if kind == "evallo_status":
+        # An existing row (even a skipped one) is answered below without
+        # re-validating, but a new one must pass every check.
+        existing = _by_key(dedupe_key)
+        if existing is None:
+            check_status_payload(payload, dedupe_key, now)
+    if kind == "reschedule_offer":
+        raise ValueError("A reschedule offer is made by the Pi, never proposed.")
+    return _insert(kind, summary, text, chat_name, payload, dedupe_key, now)
+
+
+def _by_key(dedupe_key):
+    if not dedupe_key:
+        return None
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT * FROM approvals WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+        return _public(row) if row else None
+    finally:
+        conn.close()
+
+
+def _insert(kind, summary, text, chat_name, payload, dedupe_key, now):
     conn = _conn()
     try:
         if dedupe_key:
             old = conn.execute("SELECT * FROM approvals WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
             if old:
                 return _public(old), False
-        cur = conn.execute(
-            "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
-            "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-            (kind, summary, text, chat_name, json.dumps(payload or {}), dedupe_key,
-             _iso(now), _iso(now + TTL)))
+        try:
+            cur = conn.execute(
+                "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
+                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (kind, summary, text, chat_name, json.dumps(payload or {}), dedupe_key,
+                 _iso(now), _iso(now + TTL)))
+        except sqlite3.IntegrityError:
+            # Another request inserted the same key between our read and write.
+            conn.rollback()
+            old = conn.execute("SELECT * FROM approvals WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+            if old is None:
+                raise
+            return _public(old), False
         row = conn.execute("SELECT * FROM approvals WHERE id = ?", (cur.lastrowid,)).fetchone()
         _event(conn, row, "proposed", now=now)
         conn.commit()
         return _public(row), True
+    finally:
+        conn.close()
+
+
+def needs_push(row, now=None):
+    """True for a follow up request that is still pending and unexpired but whose
+    push was never accepted (the Pi died between saving and sending). Only the
+    new kinds: older kinds keep their one push at creation."""
+    if row["kind"] not in CHOICE_KINDS or row["status"] != PENDING:
+        return False
+    if datetime.fromisoformat(row["expires_at"]) <= _now(now):
+        return False
+    conn = _conn()
+    try:
+        return conn.execute("SELECT 1 FROM approval_events WHERE approval_id = ? AND event = 'pushed'",
+                            (row["id"],)).fetchone() is None
     finally:
         conn.close()
 
@@ -219,20 +314,43 @@ def list_pending(now=None):
         conn.close()
 
 
+def _immediate():
+    """A connection whose transaction starts with BEGIN IMMEDIATE, so two taps on
+    one request queue up and the second sees what the first did: exactly one
+    winner. Autocommit mode so the BEGIN is ours."""
+    conn = sqlite3.connect(database.DB_PATH, timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("BEGIN IMMEDIATE")
+    return conn
+
+
+def _pending_row(conn, approval_id, now):
+    """The row, locked by our transaction, if it can still be decided. Raises the
+    404, 410 or 409 otherwise (committing the expiry first, so it is recorded)."""
+    _expire_due(conn, now)
+    row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+    if row is None:
+        conn.rollback()
+        raise ApprovalError(404, "No such request.")
+    if row["status"] == EXPIRED:
+        conn.commit()
+        raise ApprovalError(410, "That request expired, so nothing was done.")
+    if row["status"] != PENDING:
+        conn.rollback()
+        raise ApprovalError(409, f"That request is already {row['status']}.")
+    return row
+
+
 def decide(approval_id, approve, now=None):
-    """Approve or skip ONE request. Expired or already decided requests refuse."""
+    """Approve or skip ONE request. Expired or already decided requests refuse.
+    Follow up requests have no plain Approve: he must choose (choose())."""
     now = _now(now)
-    conn = _conn()
+    conn = _immediate()
     try:
-        _expire_due(conn, now)
-        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-        if row is None:
-            raise ApprovalError(404, "No such request.")
-        if row["status"] == EXPIRED:
-            conn.commit()
-            raise ApprovalError(410, "That request expired, so nothing was done.")
-        if row["status"] != PENDING:
-            raise ApprovalError(409, f"That request is already {row['status']}.")
+        row = _pending_row(conn, approval_id, now)
+        if approve and row["kind"] in CHOICE_KINDS:
+            conn.rollback()
+            raise ApprovalError(422, "Choose a status.")
         new = APPROVED if approve else SKIPPED
         conn.execute("UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
                      (new, _iso(now), approval_id))
@@ -241,6 +359,61 @@ def decide(approval_id, approve, now=None):
         return _public(conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone())
     finally:
         conn.close()
+
+
+def choose(approval_id, choice, now=None):
+    """He picked one of the request's options. For evallo_status the row becomes
+    approved with the choice stored (the Mac then claims it and marks Evallo);
+    for reschedule_offer Yes adds the task and finishes it, No skips it. The
+    status change, the stored choice and the audit row are ONE transaction, so a
+    Choose racing a Skip leaves exactly one winner."""
+    now = _now(now)
+    conn = _immediate()
+    try:
+        row = _pending_row(conn, approval_id, now)
+        if row["kind"] not in CHOICE_KINDS:
+            conn.rollback()
+            raise ApprovalError(422, "That request has no choices.")
+        payload = json.loads(row["payload"] or "{}")
+        if choice not in payload.get("options", []):
+            conn.rollback()
+            raise ApprovalError(422, "That is not one of the choices.")
+        payload["choice"] = choice
+        if row["kind"] == "evallo_status":
+            conn.execute("UPDATE approvals SET status = 'approved', decided_at = ?, payload = ? "
+                         "WHERE id = ?", (_iso(now), json.dumps(payload), approval_id))
+            _event(conn, row, APPROVED, detail=f"choice={choice}", now=now)
+        elif choice == "No":
+            conn.execute("UPDATE approvals SET status = 'skipped', decided_at = ?, payload = ? "
+                         "WHERE id = ?", (_iso(now), json.dumps(payload), approval_id))
+            _event(conn, row, SKIPPED, detail="choice=No", now=now)
+        else:
+            # Yes: win the row first (status done), then add the task. The task
+            # write uses its own connection, so it cannot sit inside this one;
+            # if it fails the row is marked failed and the error is raised, so
+            # he sees nothing was added instead of a silent success.
+            conn.execute("UPDATE approvals SET status = 'done', decided_at = ?, finished_at = ?, "
+                         "payload = ?, result = 'task added' WHERE id = ?",
+                         (_iso(now), _iso(now), json.dumps(payload), approval_id))
+            _event(conn, row, DONE, detail="choice=Yes", now=now)
+        conn.commit()
+    finally:
+        conn.close()
+    if row["kind"] == "reschedule_offer" and choice == "Yes":
+        try:
+            database.add_task(f"Reschedule {payload['first_name']}'s session",
+                              now=datetime.now(), scheduled_for=database.task_day())
+        except Exception as exc:
+            conn = _conn()
+            try:
+                conn.execute("UPDATE approvals SET status = 'failed', result = ? WHERE id = ?",
+                             (f"task not added: {type(exc).__name__}", approval_id))
+                _event(conn, row, FAILED, detail=f"task not added: {type(exc).__name__}", now=now)
+                conn.commit()
+            finally:
+                conn.close()
+            raise ApprovalError(500, "The task could not be added.") from exc
+    return get(approval_id)
 
 
 def claim_approved(kinds=None, now=None):
@@ -255,6 +428,8 @@ def claim_approved(kinds=None, now=None):
         for row in rows:
             if kinds and row["kind"] not in kinds:
                 continue
+            if row["kind"] == "reschedule_offer":
+                continue        # a Pi only task add, never handed to the Mac
             conn.execute("UPDATE approvals SET status = 'claimed', claimed_at = ? WHERE id = ?",
                          (_iso(now), row["id"]))
             _event(conn, row, "claimed", now=now)
@@ -278,10 +453,49 @@ def report(approval_id, ok, result="", now=None):
         conn.execute("UPDATE approvals SET status = ?, finished_at = ?, result = ? WHERE id = ?",
                      (new, _iso(now), result[:1000], approval_id))
         _event(conn, row, new, detail=result[:1000], now=now)
+        if ok and row["kind"] == "evallo_status":
+            _offer_reschedule(conn, row, now)
         conn.commit()
         return new
     finally:
         conn.close()
+
+
+def _offer_reschedule(conn, row, now):
+    """A reported Canceled gets ONE "Want to reschedule?" request. The dedupe key
+    makes a repeat report harmless. The Pi pushes it (the route does)."""
+    payload = json.loads(row["payload"] or "{}")
+    if payload.get("choice") != "Canceled":
+        return
+    first = payload.get("first_name", "")
+    offer = {"session_id": payload.get("session_id"), "first_name": first,
+             "start": payload.get("start"), "end": payload.get("end"),
+             "options": OFFER_OPTIONS, "source_approval_id": row["id"]}
+    try:
+        cur = conn.execute(
+            "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
+            "created_at, expires_at) VALUES ('reschedule_offer', ?, NULL, NULL, ?, ?, 'pending', ?, ?)",
+            (f"Reschedule {first}'s session?", json.dumps(offer),
+             f"reschedule_offer:{payload.get('session_id')}", _iso(now), _iso(now + TTL)))
+    except sqlite3.IntegrityError:
+        return
+    new = conn.execute("SELECT * FROM approvals WHERE id = ?", (cur.lastrowid,)).fetchone()
+    _event(conn, new, "proposed", now=now)
+
+
+def offer_for(approval_id):
+    """The reschedule offer a reported Canceled created, if its push is still due."""
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT payload FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if row is None:
+            return None
+        sid = json.loads(row["payload"] or "{}").get("session_id")
+        offer = conn.execute("SELECT * FROM approvals WHERE dedupe_key = ?",
+                             (f"reschedule_offer:{sid}",)).fetchone()
+    finally:
+        conn.close()
+    return _public(offer) if offer and needs_push(_public(offer)) else None
 
 
 def events(limit=100):
@@ -324,18 +538,51 @@ def chat_name_for(first_name):
 # ── Telling the phone ──
 
 APPROVAL_CATEGORY = "MILES_APPROVAL"
+# Completed, Canceled and Skip buttons; Yes and No buttons. Nova registers the actions.
+STATUS_CATEGORY = "MILES_SESSION_STATUS"
+YESNO_CATEGORY = "MILES_YESNO"
+
+
+def _when(payload):
+    """"Friday 4:15 PM to 5:00 PM" in Eastern, from the stored ISO times."""
+    start = datetime.fromisoformat(payload["start"]).astimezone(NY)
+    end = datetime.fromisoformat(payload["end"]).astimezone(NY)
+    return f"{start.strftime('%A')} {start.strftime('%-I:%M %p')} to {end.strftime('%-I:%M %p')}"
+
+
+def push_words(row):
+    """(title, body, category) for a request. Follow ups name the student by
+    first name only (exception E1 in the roadmap's Evallo rules)."""
+    payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"] or "{}")
+    if row["kind"] == "evallo_status":
+        return (f"How did {payload['first_name']}'s session go?",
+                f"{_when(payload)}. Canceled emails the family and cannot be undone.",
+                STATUS_CATEGORY)
+    if row["kind"] == "reschedule_offer":
+        return (f"Want to reschedule {payload['first_name']}'s session?",
+                f"{_when(payload)} was canceled.", YESNO_CATEGORY)
+    if row["kind"] == "imessage":
+        return "Approve?", f"To {row['chat_name']}: {row['text']}", APPROVAL_CATEGORY
+    return "Approve?", row["summary"], APPROVAL_CATEGORY
 
 
 def notify_new(row):
-    """Push one request to the phone with Approve and Skip on the lock screen.
+    """Push one request to the phone with its buttons on the lock screen.
     The buttons are the app's notification category; tapping one opens the app
-    on that request (it never approves from the lock screen blind)."""
+    on that request (it never approves from the lock screen blind). A push APNs
+    accepted is recorded as a 'pushed' event, so a request whose push never went
+    out is sent again (needs_push)."""
     import push
-    if row["kind"] == "imessage":
-        body = f"To {row['chat_name']}: {row['text']}"
-    else:
-        body = row["summary"]
-    return push.notify("Approve?", body, kind="approval",
+    title, body, category = push_words(row)
+    sent = push.notify(title, body, kind="approval",
                        data={"kind": "approval", "approval_id": row["id"],
                              "expires_at": row["expires_at"]},
-                       category=APPROVAL_CATEGORY, collapse_id=f"approval-{row['id']}")
+                       category=category, collapse_id=f"approval-{row['id']}")
+    if sent >= 1:
+        conn = _conn()
+        try:
+            _event(conn, row, "pushed")
+            conn.commit()
+        finally:
+            conn.close()
+    return sent

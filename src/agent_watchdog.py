@@ -22,6 +22,7 @@ login_expired() is the one way any part of the system says a saved login
 the exact command that fixes it and the job that failed.
 """
 
+import json
 import os
 import sqlite3
 from datetime import datetime, time, timedelta
@@ -43,6 +44,7 @@ JOBS = {
 # job itself reports a failure, once per day, and a success closes the alert.
 FAILURE_ONLY_JOBS = {
     "evallo_sessions": "The hourly Evallo sessions push",
+    "session_followups": "The session follow up check",
     "backup": "The Pi backup",
     "backup_pull": "The Mac backup pull",
 }
@@ -63,6 +65,10 @@ BACKUP_DETAILS = {
     "pull interrupted", "pull configuration invalid", "backup identity conflict",
 }
 GRACE = timedelta(minutes=30)
+# A tapped session status the Mac has not claimed, and one it claimed and never
+# reported (tutoring follow ups). Each alerts once.
+UNCLAIMED_AFTER = timedelta(minutes=5)
+UNREPORTED_AFTER = timedelta(minutes=10)
 HEARTBEAT_BY = time(19, 15)       # and since HEARTBEAT_SINCE
 HEARTBEAT_SINCE = time(19, 0)
 REMIND_AT = time(7, 0)
@@ -337,9 +343,47 @@ def check(now=None):
                          "reminded_at = ? WHERE id = ?", (_iso(now), row["id"]))
             conn.commit()
             pushed.append(_alert_push(conn, row["id"]))
+        pushed.extend(_followup_alerts(conn, now))
     finally:
         conn.close()
     return pushed
+
+
+def _followup_alerts(conn, now):
+    """One push each for a tapped session status the Mac never claimed, and one
+    it claimed but never reported. The approval_events row is written BEFORE the
+    push, so a crash or a rerun can lose an alert but never repeat it. Finished
+    and expired requests are not alerted (the status filter and the expiry check)."""
+    out = []
+    rows = conn.execute("SELECT * FROM approvals WHERE kind = 'evallo_status' "
+                        "AND status IN ('approved', 'claimed')").fetchall()
+    for row in rows:
+        expires = datetime.fromisoformat(row["expires_at"])
+        payload = json.loads(row["payload"] or "{}")
+        first, choice = payload.get("first_name", "the student"), payload.get("choice", "")
+        if row["status"] == "approved":
+            if expires <= now or now - datetime.fromisoformat(row["decided_at"]) < UNCLAIMED_AFTER:
+                continue
+            event = "waiting_alerted"
+            title = "Session status is waiting"
+            body = (f"Marking {first}'s session {choice} is waiting. The Mac is not checking in. "
+                    f"It expires at {expires.astimezone(TZ).strftime('%-I:%M %p')}.")
+        else:
+            if now - datetime.fromisoformat(row["claimed_at"]) < UNREPORTED_AFTER:
+                continue
+            event = "unreported_alerted"
+            title = "Session status not confirmed"
+            body = f"The Mac took {first}'s session ({choice}) and never reported. Check Evallo."
+        if conn.execute("SELECT 1 FROM approval_events WHERE approval_id = ? AND event = ?",
+                        (row["id"], event)).fetchone():
+            continue
+        conn.execute("INSERT INTO approval_events (at, approval_id, event, kind, chat_name, text, "
+                     "detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (_iso(now), row["id"], event, row["kind"], row["chat_name"], row["text"], choice))
+        conn.commit()
+        _push(title, body, data={"approval_id": row["id"]}, collapse_id=f"followup-{row['id']}-{event}")
+        out.append(body)
+    return out
 
 
 def _alert_push(conn, alert_id):
