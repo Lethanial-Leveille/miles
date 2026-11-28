@@ -2,6 +2,17 @@
 
 Written at 02:30 EST on Nov 28 2026 for whoever resumes, human or agent. Authority: Lethanial said to stop before `scripts/deploy.sh` ran, because he was going to bed. Nothing in this handoff has been deployed beyond what the first section says.
 
+## Update, Nov 28 2026 13:07 EST: deployed
+
+The deploy resumed and finished. Everything below this section describes the state before it and is kept as the record.
+
+- `scripts/deploy.sh` ran after Lethanial's go ahead. The Pi is at `94ff9cf`, `data/deployed_commit` matches, schema stays 50, and the checkout is clean. `miles-server` and `miles-voice` restarted at 13:07:48 EST with no journal errors or tracebacks since. `/openapi.json` answers 404, `/status` answers 401, and the scheduled health check right after the deploy passed all 7 checks. (There is no `/health` route; `POST /health/sync` is the Apple Health upload.)
+- Fresh backup before the deploy: `~/miles/data/backups/miles-before-tasks-deploy-94ff9cf-20261128-125751.db`, schema 50, integrity ok, copied to `~/miles-backups-private/` with matching hashes. Rollback is that backup plus `git checkout ef600e6` and a restart, asked first.
+- The Mac Evallo session push ran after the deploy and pushed 11 ids.
+- First real runs of `scripts/accept` (branch `infra/acceptance-harness`, unmerged): the first run failed nearly every case because the temporary instance redirects `HOME`, so `src/embeddings.py` `get_model()` tried to download its model from `huggingface.co`. The instance now reads the Pi's own model cache offline. The harness also gained a line per finished case, `--report-file`, an ERROR result per crashed case, a canary that stops a run on a repeated unexpected outbound call, and the claim scan from `fix/bug-batch-a`. A full run takes about 7 minutes and about 100 model calls (roughly 85 thousand input and 8 thousand output tokens, plus cache).
+- Results, the same on the final pre deploy run, on `ef600e6` and after the deploy: the task add, daily, duplicate, skip, stop, timer, reminder and list add scenarios pass on both channels. Three groups fail or flake, none of them a regression. A vague "cancel that" is answered with "Cancel what? A timer, a reminder, an event" and never offers the seeded tasks. "The second one" has no referent, because Nova never lists the tasks, so the scenario's premise does not hold. "Did I add eggs?" is flaky on text and voice: 2 of 8 first attempts pass on both `ef600e6` and `94ff9cf`, and a wrong "I don't have your grocery list" is the usual reply. The first two are real behavior gaps plus loose wording expectations; the third is a real, flaky lookup problem. None is in `docs/KNOWN_LIMITS.md` yet.
+- Not done: the harness branch is not pushed or merged, and the three findings above are not yet entered as known limits.
+
 ## Where the deploy stopped
 
 The deploy of main `94ff9cf` to the Pi is **paused before step 4**. `scripts/deploy.sh` has **not** been run, and no sudo command was run.
