@@ -448,3 +448,33 @@ def test_future_dated_pull_does_not_mask_staleness(db, pushes, monkeypatch):
     assert "backup_pull_stale" in open_jobs, (
         "A future-dated pull receipt must not mask the staleness alert"
     )
+
+
+def test_disk_low_alert(db, pushes, monkeypatch):
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+    monkeypatch.setattr(W.nightly_backup, "PRUNING_ENABLED", False)
+
+    # Mock disk_free to return below threshold.
+    low = W.nightly_backup.DISK_LOW_BYTES - 1
+    monkeypatch.setattr(W.nightly_backup, "disk_free", lambda root: low)
+
+    W.check(now=started + timedelta(hours=1))
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert W._DISK_JOB in open_jobs, "disk-low alert should be created when free < DISK_LOW_BYTES"
+    disk_push = [body for _, body, _ in pushes if "GiB free" in body]
+    assert disk_push, "disk-low push should include GiB free in body"
+    assert pushes[-1][2]["category"] is None, "disk-low alert uses safe=True (backup alert)"
+
+    # Mock disk_free to return above threshold; check clears the alert.
+    high = W.nightly_backup.DISK_LOW_BYTES + 1
+    monkeypatch.setattr(W.nightly_backup, "disk_free", lambda root: high)
+
+    W.check(now=started + timedelta(hours=2))
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert W._DISK_JOB not in open_jobs, "disk-low alert should be resolved when free >= DISK_LOW_BYTES"
