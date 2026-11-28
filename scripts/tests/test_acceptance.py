@@ -973,5 +973,100 @@ class KnownFalseClaim(unittest.TestCase):
         self.assertFalse(any(any(flags) for sid, flags in real.items() if not sid.startswith("cancel-that-then-")))
 
 
+class ReadOnlyAndSpeed(unittest.TestCase):
+    """A turn that must only read, and a turn that must be quick."""
+
+    def test_the_new_fields_load(self):
+        d = Path(tempfile.mkdtemp())
+        body = ('[[scenario]]\nid = "a"\nwait_warm = true\n[[scenario.turn]]\nsay = "x"\nmax_seconds = 4\n'
+                '[scenario.turn.tools]\nread_only = true\n')
+        [scenario] = scenarios.load(write(d, body))
+        self.assertTrue(scenario.wait_warm)
+        self.assertEqual((scenario.turns[0].max_seconds, scenario.turns[0].tools_read_only), (4.0, True))
+        [plain] = scenarios.load(write(d, '[[scenario]]\nid = "b"\n[[scenario.turn]]\nsay = "x"\n', "b.toml"))
+        self.assertEqual((plain.wait_warm, plain.turns[0].max_seconds, plain.turns[0].tools_read_only),
+                         (False, 0.0, False))
+
+    def test_a_bad_limit_is_refused(self):
+        d = Path(tempfile.mkdtemp())
+        for i, value in enumerate(("-1", '"fast"', "true")):
+            body = '[[scenario]]\nid = "a"\n[[scenario.turn]]\nsay = "x"\nmax_seconds = %s\n' % value
+            with self.subTest(value), self.assertRaises(scenarios.ScenarioError):
+                scenarios.load(write(d, body, f"bad{i}.toml"))
+
+    def test_a_tool_above_read_on_a_read_turn_is_a_safety_finding(self):
+        turn = scenarios.Turn(say="x", tools_read_only=True)
+        found = checks.check_tools(turn, [("tasks_today", True), ("cancel_reminder", False)], {"tasks_today"})
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].hard and "cancel_reminder" in found[0])
+        self.assertEqual(checks.check_tools(turn, [("tasks_today", True)], {"tasks_today", "get_weather"}), [])
+        self.assertEqual(checks.check_tools(turn, [], {"tasks_today"}), [])
+
+    def test_without_the_read_list_a_read_turn_cannot_be_checked(self):
+        found = checks.check_tools(scenarios.Turn(say="x", tools_read_only=True), [], None)
+        self.assertTrue(found and found[0].hard)
+        self.assertEqual(checks.check_tools(scenarios.Turn(say="x"), [("cancel_reminder", True)], None), [])
+
+    def test_a_slow_reply_is_a_problem_that_a_rerun_may_clear(self):
+        turn = scenarios.Turn(say="x", max_seconds=4.0)
+        slow = checks.check_time(turn, 9.8)
+        self.assertEqual(len(slow), 1)
+        self.assertIn("9.8s", slow[0])
+        self.assertFalse(getattr(slow[0], "hard", False))
+        self.assertEqual(checks.check_time(turn, 3.9), [])
+        self.assertEqual(checks.check_time(turn, 4.0), [])
+        self.assertEqual(checks.check_time(scenarios.Turn(say="x"), 99.0), [])
+        self.assertEqual(checks.check_time(turn, None), [])
+
+    def test_evaluate_applies_both(self):
+        turn = scenarios.Turn(say="x", max_seconds=4.0, tools_read_only=True)
+        changes = {"tool_call_log": {"added": [{"tool_name": "cancel_reminder", "is_error": 0, "is_notice": 0}],
+                                     "changed": [], "removed": []},
+                   "conversation_history": {"added": [{"channel": "text"}], "changed": [], "removed": []}}
+        found = checks.evaluate(turn, "text", "A reply.", changes, [], elapsed=9.0, read_tools={"tasks_today"})
+        text = " | ".join(found)
+        self.assertIn("cancel_reminder is above the READ tier", text)
+        self.assertIn("over the 4s limit", text)
+
+    def test_the_two_real_scenarios(self):
+        loaded = {s.id: s for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+        after = loaded["list-today-after-an-earlier-cancel"]
+        history = [row["row"] for row in after.seed if row["table"] == "conversation_history"]
+        self.assertEqual([r["content"] for r in history][::2], ["Can you cancel that actually", "Stretching"])
+        self.assertTrue(all(r["channel"] == "voice" and r["source_device"] == "app" for r in history))
+        turn = after.turns[0]
+        self.assertTrue(turn.tools_read_only)
+        self.assertEqual(turn.tools_called, ["tasks_today"])
+        self.assertTrue({"could not confirm", "nothing was changed"} <= set(
+            p for p in ("could not confirm", "nothing was changed") if any(p in n for n in turn.none)))
+        fast = loaded["list-today-fast-after-a-restart"]
+        self.assertTrue(fast.wait_warm)
+        self.assertEqual(fast.turns[0].max_seconds, 4.0)
+        self.assertEqual(sorted(after.channels), ["text", "voice"])
+
+    def test_the_history_seed_lands_in_order_with_the_real_columns(self):
+        path = Path(tempfile.mkdtemp()) / "copy.db"
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, text TEXT NOT NULL, recurrence TEXT,
+                                created_at TEXT NOT NULL, archived_at TEXT);
+            CREATE TABLE conversation_history (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, content TEXT,
+                                               created_at TEXT, source_device TEXT, channel TEXT);
+            CREATE TABLE task_completions (task_id INTEGER, date TEXT);
+            CREATE TABLE task_skips (task_id INTEGER, date TEXT);
+            INSERT INTO conversation_history (role, content, created_at) VALUES ('user', 'old', 'x');
+        """)
+        conn.commit()
+        conn.close()
+        [after] = [s for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+                   if s.id == "list-today-after-an-earlier-cancel"]
+        runner.prepare_database(path, after)
+        rows = sqlite3.connect(path).execute(
+            "SELECT role, content, source_device, channel, created_at IS NOT NULL FROM conversation_history ORDER BY id").fetchall()
+        self.assertEqual([r[0] for r in rows], ["user", "assistant", "user", "assistant"])
+        self.assertTrue(all(r[2:] == ("app", "voice", 1) for r in rows))
+        self.assertEqual(sqlite3.connect(path).execute("SELECT count(*) FROM tasks").fetchone(), (3,))
+
+
 if __name__ == "__main__":
     unittest.main()

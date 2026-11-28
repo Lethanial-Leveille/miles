@@ -1055,6 +1055,30 @@ def _evallo_422(problems):
         {"loc": [field], "type": kind} for field, kind in problems]})
 
 
+def _warm_embeddings():
+    """Load the embedding model off the request path.
+
+    Importing sentence_transformers takes about five seconds on the Pi and
+    loading the model another one and a half; after that a query takes milliseconds.
+    Left lazy, all of it lands on the first app turn after every restart, a turn
+    he is waiting through: on Nov 28 2026 "What's on my list for today" took 9.8
+    seconds, 6.4 of them this. miles-voice already does the same at its start.
+    If the model fails to load, hybrid search degrades to keyword and nothing raises."""
+    try:
+        if embeddings.headless():
+            return
+        embeddings.get_model()
+        print("Embedding model ready.", flush=True)
+    except Exception as exc:
+        print(f"Embedding model unavailable, retrieval is keyword only: {type(exc).__name__}",
+              flush=True)
+
+
+@app.on_event("startup")
+def _warm_embeddings_at_start():
+    threading.Thread(target=_warm_embeddings, daemon=True, name="warm-embeddings").start()
+
+
 @app.on_event("startup")
 def _evallo_filter_off_until_a_push():
     """The Evallo filter is off after every miles-server start, until the Mac's

@@ -261,6 +261,12 @@ class IntentGate:
     # A question about his own things never needs to store a new fact, so on a
     # question turn `remember` stays hidden even though the other tools are offered.
     question: bool = False
+    # A turn that only reads, a question or a lookup. Nothing above the READ tier is
+    # offered or allowed, timers, reminders, lists, calendar and remembered facts
+    # included, in any round. Set for a read the model called no_change; a
+    # no_change for a change that is not a task (a calendar write, remember, a
+    # text) is not a read and keeps `others`.
+    read_only: bool = False
 
     @property
     def authoritative(self):
@@ -271,6 +277,8 @@ class IntentGate:
         return self.tool is not None or self.confirm
 
     def offers(self, name):
+        if self.read_only:
+            return False
         return (name == self.tool or (self.confirm and name == "confirm_pending_action")
                 or (self.others and name not in COVERED_TOOLS and name != "confirm_pending_action"
                     and not (self.question and name == "remember")))
@@ -286,11 +294,15 @@ def closed_gate(confirm=False):
     return IntentGate(confirm=confirm)
 
 
-def no_change_gate(question=False):
+def no_change_gate(question=False, read_only=False):
     """The gate for a flagged turn the model called no_change: the covered
     tools stay hidden, every other tool is offered as it was before this step,
-    except `remember` when the turn is a question."""
-    return IntentGate(others=True, question=question)
+    except `remember` when the turn is a question. A read (a question or a
+    lookup) is stricter: no tool above the READ tier at all, because a read has
+    no reason to change anything and a mutating call on one is a mistake. On
+    Nov 28 2026 "What's on my list for today" got a cancel_reminder call and
+    the refusal text as its answer."""
+    return IntentGate(others=not read_only, question=question, read_only=read_only)
 
 
 def _refuse(text):
@@ -684,6 +696,22 @@ def _asks_a_question(utterance):
     if re.match(r"^(?:can|could|would|will) you\b", text, re.I):
         return False
     return bool(_READ_START.match(text))
+
+
+# Asking to be told something, without a question word. "Tell me what is on my
+# list" and "show me my calendar" are reads. "Tell me at five to call" is not,
+# and "list" or "read" alone is too ambiguous to count.
+_LOOKUP_START = re.compile(
+    r"^(?:tell me (?:what|which|when|where|who|how|whether|if|about)|show me|read me|read out|"
+    r"give me (?:my|the|a summary)|list (?:my|the|all|what))\b", re.I)
+
+
+def is_read_request(utterance):
+    """A question, or a request to be told something. The turn only reads, so a
+    tool that changes anything has no place in it."""
+    text = " ".join((utterance or "").split()).strip(" .!")
+    text = re.sub(r"^(?:please|hey nova|nova)[, ]+", "", text, flags=re.I)
+    return _asks_a_question(text) or bool(_LOOKUP_START.match(text))
 
 
 _POLITE_OPEN = re.compile(r"^(?:please\s+)?(?:(?:can|could|would|will) you\s+(?:please\s+)?)?", re.I)

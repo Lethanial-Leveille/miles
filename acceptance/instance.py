@@ -80,6 +80,21 @@ def main():
         result = brain.ask_nova(body.message, followup=body.followup)
         return {"text": result.text}
 
+    @router.get("/warm")
+    def warm():
+        # Whether the embedding model is in memory, so a scenario that times its
+        # first turn can wait for the server's startup warm-up like a real restart
+        # does. A commit without the warm-up never answers true.
+        import embeddings
+        return {"warm": bool(getattr(embeddings, "is_loaded", lambda: False)())}
+
+    @router.get("/read_tools")
+    def read_tools():
+        # The tools at the READ tier. Every other tool changes something.
+        from tools import Permission
+        reg = brain.registry
+        return {"read": sorted(n for n in reg.names() if reg.get(n).permission is Permission.READ)}
+
     @router.post("/drain")
     def drain():
         items, spoken = outbox.drain()

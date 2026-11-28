@@ -582,6 +582,17 @@ the phone, never coordinates.
 - Why a failed turn must not kill the voice loop, and why the boundary is not in `brain.py`: [BRAIN.md](BRAIN.md#failure-boundaries)
 - What broke and how it was found: [INCIDENTS.md](INCIDENTS.md)
 
+## Deploy step: the server warms its embedding model
+
+`miles-server` loads the embedding model in a background thread when it starts (`server._warm_embeddings`), about 7 seconds on the Pi (5 to import `sentence_transformers`, 1.3 to load the model). Until it finishes, the first app turn that needs memory retrieval pays whatever is left. Before this existed, the first app turn after every restart took about 10 seconds (Nov 28 2026: "What's on my list for today" took 9.8 s).
+
+**After every deploy that restarts `miles-server`, add these steps to the deploy plan:**
+
+1. Wait for `Embedding model ready.` in `journalctl -u miles-server` (about 7 seconds after the restart). `Embedding model unavailable, retrieval is keyword only` means the load failed: look at why before going on.
+2. **Backstop: send one throwaway question from the app,** a plain one such as "what's the weather", before he uses it. It does the same work a first real turn would, so a failed or still running warm-up costs the throwaway turn and not his. The turn is recorded in `timing_log` (`turn_type = 'app'`, with `intent_ms`, `retrieval_ms`, `claude_ttft_ms`, `tool_ms` and `second_ttft_ms`), so a slow one can be read from the table.
+
+The harness scenario `list-today-fast-after-a-restart` checks the same thing with a limit of 4 seconds.
+
 ## Deploy step: the Mac's nightly backup verifier pin
 
 The Mac's pull (`scripts/backup_pull.py` in the Mac repo, launch agent `com.lethanial.miles-backup-pull`, daily at 04:40) executes a local, pinned copy of the Pi's `src/nightly_backup.py` to verify each set, and refuses to run if the file or its hash no longer matches. The pin is `~/.config/miles-evallo/backup_verifier.json` (`path` is a Mac path, `sha256` the file's hash) and the file is `~/.config/miles-evallo/nightly_backup.py`, both mode 600.

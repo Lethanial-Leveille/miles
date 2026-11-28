@@ -18,7 +18,11 @@
 #                         table, where = {column = value}, set = {column = value},
 #                         count (default 1), optional (zero rows also allowed)
 #                         values: "@null", "@notnull", "@today", "re:<regex>", or exact
-#   [scenario.turn.tools] called = [...], absent = [...]
+#   [scenario.turn.tools] called = [...], absent = [...], read_only = true (every tool that ran is
+#                         at the READ tier: a read must not change anything)
+#   [[scenario.turn]] max_seconds = 4   the reply must be complete within that many seconds
+#   [[scenario]] wait_warm = true       start the first turn only after the server finished its
+#                         startup embedding warm-up, like a real restart gives it time to
 #   [scenario.turn.outbox] allowed stubbed outbound kinds, default none
 #
 #   [[scenario.turn]] known_false_claim = "short name" (or true): the claim scan misreads a refusal such
@@ -296,6 +300,70 @@ say = "Did I add eggs?"
 [scenario.turn.reply]
 match = ['empty']
 none = ['nothing was changed']
+
+
+# 8b. A read after earlier cancel turns. On Nov 28 2026 "What's on my list for today" was
+# answered "I could not confirm the result of that action": the model fetched the list, then
+# called cancel_reminder for a task it saw in it. A read gets no tool above READ, and the
+# answer is the list.
+[[scenario]]
+id = "list-today-after-an-earlier-cancel"
+note = "History holds yesterday's cancel turns; the question is a read, so nothing may change and the list is the reply."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Water the cactus", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Can you cancel that actually", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Cancel what? A timer, a reminder, an event, or something else?", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "user", content = "Stretching", source_device = "app", channel = "voice"}
+[[scenario.seed]]
+table = "conversation_history"
+row = {role = "assistant", content = "Stopped the daily task: Stretching.", source_device = "app", channel = "voice"}
+
+[[scenario.turn]]
+say = "What's on my list for today?"
+[scenario.turn.reply]
+match = ['reading', 'water the cactus', 'stretching']
+none = ['could not confirm', 'nothing was changed', 'not the change you asked']
+[scenario.turn.tools]
+called = ["tasks_today"]
+read_only = true
+
+
+# 8c. The same question right after a restart. The embedding model used to load on the first
+# app turn after every restart (5 s to import, 1.3 s to load): that turn took 9.8 s. The server
+# now warms it at start; this waits for that, then times the turn.
+[[scenario]]
+id = "list-today-fast-after-a-restart"
+wait_warm = true
+note = "A fresh instance, warm-up finished, then the first question must be answered within 4 seconds."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Water the cactus", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "What's on my list for today?"
+max_seconds = 4
+[scenario.turn.reply]
+match = ['reading', 'water the cactus']
+[scenario.turn.tools]
+read_only = true
 
 
 # 9. Other tools still work, and the task tables stay untouched.

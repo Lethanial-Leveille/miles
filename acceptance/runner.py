@@ -316,6 +316,20 @@ class Instance:
         return _http("POST", f"{self.base}/_accept/voice_turn", self.auth,
                      {"message": message, "followup": followup}, TURN_TIMEOUT_S)["text"]
 
+    def wait_warm(self, timeout=60):
+        """Wait for the server's startup warm-up, as a real restart gives it time to
+        finish before the first question. A commit that has none never gets there, and
+        then the turn is timed cold, which is what its limit is for."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _http("GET", f"{self.base}/_accept/warm", self.auth, timeout=5)["warm"]:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def read_tools(self):
+        return set(_http("GET", f"{self.base}/_accept/read_tools", self.auth, timeout=10)["read"])
+
     def drain(self):
         """Outbox entries, spoken text and Claude usage since the last drain."""
         out = _http("POST", f"{self.base}/_accept/drain", self.auth, {})
@@ -345,8 +359,13 @@ def play_case(case, ws, pristine, live_db, key_file):
         schema = checks.check_schema(checks.snapshot(case_db))
         if schema:
             raise HarnessError("the database copy does not fit the checks: " + "; ".join(schema))
+        read_tools = instance.read_tools() if any(t.tools_read_only for t in case.scenario.turns) else None
+        if case.scenario.wait_warm:
+            instance.wait_warm()
+            instance.drain()
         for number, turn in enumerate(case.scenario.turns, 1):
             before = checks.snapshot(case_db)
+            turn_started = time.monotonic()
             try:
                 if case.channel == "text":
                     reply = instance.text_turn(turn.say, conversation)
@@ -358,12 +377,14 @@ def play_case(case, ws, pristine, live_db, key_file):
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 problems.append((number, [f"the instance did not answer: {type(exc).__name__}"]))
                 break
+            elapsed = time.monotonic() - turn_started
             time.sleep(SETTLE_S)
             outbox, spoken = instance.drain()
             changes = checks.diff(before, checks.snapshot(case_db))
             played += 1
             last_reply = reply
-            found, noted = split_found(checks.evaluate(turn, case.channel, reply, changes, outbox, spoken=spoken))
+            found, noted = split_found(checks.evaluate(turn, case.channel, reply, changes, outbox, spoken=spoken,
+                                                       elapsed=elapsed, read_tools=read_tools))
             ws.notes.update((case.name, number, str(text)) for text in noted)
             if found:
                 problems.append((number, found))

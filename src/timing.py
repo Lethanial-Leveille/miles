@@ -46,6 +46,29 @@ def begin_turn(turn_type):
         }
 
 
+def begin_app_turn():
+    """Open a record for a turn that arrived through the app. The record is one
+    per process, so when another turn is already open this one goes untimed
+    rather than discarding it: begin_turn would drop the open record. Returns
+    True when the caller owns the record and must close it with end_turn or
+    abandon_turn. An app turn has no speech end, so its total is the time from
+    the request arriving to the reply being complete."""
+    global _turn
+    with _lock:
+        if _turn is not None:
+            return False
+        _turn = {
+            "turn_type": "app",
+            "speech_end": None,
+            "started": time.monotonic(),
+            "action_fired": False,
+            "local_intent": False,
+            "model": None,
+            "stages": {},
+        }
+        return True
+
+
 def abandon_turn():
     """Drop the current turn without logging it.
 
@@ -147,8 +170,8 @@ def note_action(action_ms):
 def note_intent(intent_ms):
     """Time of the intent call that runs before a turn that could change
     something. Kept in the turn record and printed with the latency line, so the
-    added wait on task turns can be read from the journal. It has no column in
-    timing_log, because the owner approved no new migration for it."""
+    added wait on task turns can be read from the journal, and written to
+    timing_log.intent_ms (migration 051, added with the app turn stages)."""
     with _lock:
         if _turn is None:
             return
@@ -250,6 +273,8 @@ def end_turn(transcript=None, response=None):
         turn, _turn = _turn, None
 
     stages = turn["stages"]
+    if turn.get("started") is not None and stages.get("total_perceived_ms") is None:
+        stages["total_perceived_ms"] = (time.monotonic() - turn["started"]) * 1000.0
     log_timing(
         turn_type=turn["turn_type"],
         action_fired=turn["action_fired"],
@@ -274,6 +299,8 @@ def end_turn(transcript=None, response=None):
         local_intent=turn["local_intent"],
         bridge_ms=stages.get("bridge_ms"),
         claude_head_start_ms=stages.get("claude_head_start_ms"),
+        intent_ms=stages.get("intent_ms"),
+        retrieval_ms=stages.get("retrieval_ms"),
     )
 
     if stages.get("intent_ms") is not None:

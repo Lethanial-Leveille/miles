@@ -363,11 +363,14 @@ class TurnSafety:
         check missed has no way to change anything."""
         if self.gate is None:
             return schemas
+        # A read only turn is offered READ tools and nothing else, timers included.
+        read_only = getattr(self.gate, "read_only", False)
         kept = []
         for schema in schemas:
             name = schema["name"]
-            if (name not in registry
-                    or registry.get(name).permission in (Permission.READ, Permission.CONTROL)
+            permission = registry.get(name).permission if name in registry else None
+            if (permission is None or permission is Permission.READ
+                    or (permission is Permission.CONTROL and not read_only)
                     or self.gate.offers(name)):
                 kept.append(schema)
         return kept
@@ -395,6 +398,11 @@ class TurnSafety:
                 refusals[index] = "Nothing was changed. You don't have permission for that."
             elif not _valid_args(spec, block.input):
                 refusals[index] = REFUSED
+            elif (self.gate is not None and getattr(self.gate, "read_only", False)
+                  and spec.permission is not Permission.READ):
+                # Also enforced here, in every round: a model that names a tool it was
+                # never shown, or one the history made familiar, still changes nothing.
+                refusals[index] = NOT_ASKED
             elif (self.gate is not None and spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
                   and not self.gate.permits(block.name, block.input)):
                 # Checked in every round, before any call in the batch runs.

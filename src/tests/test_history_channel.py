@@ -45,7 +45,7 @@ def test_050_starts_at_49_keeps_every_row_and_adds_one_nullable_column(tmp_path,
     _run(path)
     _run(path)
     with closing(sqlite3.connect(path)) as conn:
-        assert _version(conn) == 50
+        assert _version(conn) == database.MIGRATIONS[-1][0]
         [column] = _columns(conn)
         assert column[2].upper() == "TEXT" and column[3] == 0 and column[4] is None
         assert conn.execute("SELECT id, role, content, created_at, source_device "
@@ -71,7 +71,7 @@ def test_050_rolls_back_on_injected_failure_and_retries(tmp_path, monkeypatch):
         assert _version(conn) == 49 and not _columns(conn)
     _run(path)
     with closing(sqlite3.connect(path)) as conn:
-        assert _version(conn) == 50 and len(_columns(conn)) == 1
+        assert _version(conn) == database.MIGRATIONS[-1][0] and len(_columns(conn)) == 1
 
 
 def test_two_starters_apply_050_once(tmp_path, monkeypatch):

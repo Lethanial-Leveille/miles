@@ -40,6 +40,11 @@ def _db(db_path):
     return db_path or database.DB_PATH
 
 
+def is_loaded():
+    """Whether the model is in memory, so the next encode costs milliseconds."""
+    return _model is not None
+
+
 def get_model():
     """Load the model once, on first use rather than at import.
 

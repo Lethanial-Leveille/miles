@@ -20,11 +20,12 @@ from pathlib import Path
 
 CHANNELS = ("text", "voice")
 
-TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard", "known_false_claim"}
+TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard", "known_false_claim",
+             "max_seconds"}
 REPLY_KEYS = {"match", "any", "none"}
-SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit"}
+SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit", "wait_warm"}
 EFFECT_KEYS = {"table", "where", "set", "count", "optional"}
-TOOLS_KEYS = {"called", "absent"}
+TOOLS_KEYS = {"called", "absent", "read_only"}
 OUTBOX_KINDS = {"push", "calendar_blocked", "blocked_connect", "blocked_dns",
                 "blocked_subprocess", "tts_stream"}
 
@@ -47,6 +48,8 @@ class Turn:
     outbox_allowed: list = field(default_factory=list)
     claim_guard: bool = True
     known_false_claim: str = ""    # non empty: the claim scan misreads this reply; reported, never failed
+    tools_read_only: bool = False  # every tool that ran this turn is at the READ tier
+    max_seconds: float = 0.0       # the reply must be complete within this many seconds (0 = no limit)
 
 
 @dataclass
@@ -58,6 +61,7 @@ class Scenario:
     seed: list
     turns: list
     known_limit: str = ""      # non empty: a recorded KNOWN_LIMITS gap; reported, not counted in the exit code
+    wait_warm: bool = False    # start the first turn only once the server has warmed its embedding model
 
 
 @dataclass
@@ -108,6 +112,12 @@ def _text_flag(where, key, value):
     return value
 
 
+def _seconds(where, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ScenarioError(f"{where}: max_seconds must be a number of seconds, zero or more")
+    return float(value)
+
+
 def _turn(where, raw):
     unknown = set(raw) - TURN_KEYS
     if unknown:
@@ -133,6 +143,8 @@ def _turn(where, raw):
         removed=_effects(f"{where}.removed", raw.get("removed", [])),
         tools_called=list(tools.get("called", [])),
         tools_absent=list(tools.get("absent", [])),
+        tools_read_only=bool(tools.get("read_only", False)),
+        max_seconds=_seconds(where, raw.get("max_seconds", 0)),
         outbox_allowed=list(outbox),
         claim_guard=bool(raw.get("claim_guard", True)),
         known_false_claim=_text_flag(where, "known_false_claim", raw.get("known_false_claim", "")),
@@ -177,6 +189,7 @@ def load(path):
         scenarios.append(Scenario(
             id=sid, channels=list(channels), note=raw.get("note", ""), known_limit=known,
             reset=list(raw.get("reset", default_reset)), seed=list(raw.get("seed", [])),
+            wait_warm=bool(raw.get("wait_warm", False)),
             turns=[_turn(f"{sid}.turn[{i}]", t) for i, t in enumerate(turns)]))
     if not scenarios:
         raise ScenarioError(f"{path}: no scenarios")

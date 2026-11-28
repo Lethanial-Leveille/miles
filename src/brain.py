@@ -745,7 +745,8 @@ def _with_recalled(messages: list, query: str, log: bool = True) -> list:
     if not messages or messages[-1]["role"] != "user":
         return messages
 
-    hits = search_memories(query, limit=RECALL_LIMIT, exclude=_resident_ids(), log=log)
+    with timing.stopwatch("retrieval_ms"):
+        hits = search_memories(query, limit=RECALL_LIMIT, exclude=_resident_ids(), log=log)
     if not hits:
         return messages
 
@@ -1235,6 +1236,31 @@ async def _dispatch_tools(blocks, model, tier, safety):
     return results
 
 
+def _read_outputs(results):
+    """What the READ tools of one round returned, as the sentences they are."""
+    outputs = []
+    for result in results:
+        if _tool_permission(result["block"]) is Permission.READ and not result["is_error"]:
+            output = result["output"]
+            if isinstance(output, str) and output.strip():
+                outputs.append(output.strip())
+    return outputs
+
+
+def _answer_from_reads(gate, results, read_outputs):
+    """The reply for a read only turn whose model also asked for a change that was
+    refused or failed: what the reads already fetched, never the refusal text.
+    "What's on my list for today" was answered "I could not confirm the result of
+    that action" with the list already in hand. None when the turn was not a read
+    only one or fetched nothing, so every other turn still speaks what happened."""
+    if gate is None or not getattr(gate, "read_only", False) or not read_outputs:
+        return None
+    if any(not result["is_error"] for result in results
+           if _tool_permission(result["block"]) is not Permission.READ):
+        return None
+    return " ".join(dict.fromkeys(read_outputs))[:700]
+
+
 def _code_reply(results, staged=None):
     parts = []
     for result in results:
@@ -1374,6 +1400,9 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
     safety = TurnSafety(user_text, cancelled or threading.Event(), allow_writes=allow_writes)
     safety.exchange_key = (device, actor)
     scope = (device, channel, actor, app_conversation if device == "app" else conversation_start)
+    # An app turn gets its own timing_log row, with the same stages as a voice turn.
+    timed = device == "app" and timing.begin_app_turn()
+    reply_text = None
     try:
         # His location, if the app sent one, lives for this turn only; see turn_location.
         with turn_location.for_turn(*(location or (None, None))), \
@@ -1382,11 +1411,20 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
             safety.expected_confirmation = pending_action.expects_confirmation()
             result = await _committed_turn(user_text, device, channel, tier, on_text, speculation,
                                            named, conversation_start, followup, safety)
+            reply_text = result.text
             return result._replace(proposal_receipt=pending_action.presented_receipt())
     except asyncio.CancelledError:
         safety.cancelled.set()
         raise
     finally:
+        if timed:
+            try:
+                if reply_text is None:
+                    timing.abandon_turn()
+                else:
+                    timing.end_turn(transcript=user_text, response=reply_text)
+            except Exception:
+                print("Turn timing not recorded.", flush=True)
         tasks = [task for task in safety.workers if not task.done()]
         if tasks:
             safety.cancelled.set()
@@ -1457,6 +1495,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
         else:
             intent = await task_intent.request_intent(_claude(), user_text, choice[1] if choice else None)
         intent_ms = (time.monotonic() - intent_started) * 1000.0
+        timing.note_intent(intent_ms)       # first write wins, so request_intent's own note is kept
         verdict = task_intent.validate(intent, user_text, choice=choice, tier=tier, followup=answer_ctx)
         timing.note_verdict(verdict.kind)
         if answer_ctx is not None and verdict.kind == "none":
@@ -1480,7 +1519,13 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
         else:
             # The model called it no_change. The covered tools stay hidden and
             # the calendar, remember and the other tools keep their own flow.
-            safety.gate = task_intent.no_change_gate(question=verdict.question)
+            # A read (a question, or "tell me ...") may use no tool above READ: nothing in
+            # it asks for a change, and a stray mutating call is a mistake that ends as a
+            # refusal spoken in place of the answer. A no_change for a change that is not
+            # a task (a calendar write, remember, a text) is not a read and keeps `others`.
+            safety.gate = task_intent.no_change_gate(
+                question=verdict.question,
+                read_only=verdict.question or task_intent.is_read_request(user_text))
     # Taken here, not inside build_request: consuming the alerts is a side
     # effect, and a speculative turn has to be able to build the same request
     # without one.
@@ -1668,6 +1713,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
         tool_start  = time.monotonic()
         bridge      = await _bridge_if_slow(tool_future, None if heard.cut or mutating else bridge_key)
         results     = await tool_future
+        read_outputs = _read_outputs(results)
         remembered = [r["block"].input.get("content", "") for r in results
                       if r["block"].name == "remember" and not r["is_error"]]
         timing.note_tool((time.monotonic() - tool_start) * 1000.0)
@@ -1697,7 +1743,8 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             final_text = ""
         elif authoritative:
             _emit(on_text, "reset", "")
-            final_text = _code_reply(results, staged)
+            final_text = (_answer_from_reads(safety.gate, results, read_outputs)
+                          or _code_reply(results, staged))
             if safety.expects_action and not safety.used and not staged:
                 # Only reads ran, so the change that was asked for did not happen.
                 final_text = f"{final_text} {NO_ACTION}".strip()
@@ -1816,11 +1863,13 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                     break
                 called_tools |= {b.name for b in more_tools}
                 more_results = await _dispatch_tools(more_tools, model, tier, safety)
+                read_outputs += _read_outputs(more_results)
                 remembered += [r["block"].input.get("content", "") for r in more_results
                                if r["block"].name == "remember" and not r["is_error"]]
                 if _has_mutation(more_tools):
                     _emit(on_text, "reset", "")
-                    outcome = _code_reply(more_results, pending_action.words_for_turn())
+                    outcome = (_answer_from_reads(safety.gate, more_results, read_outputs)
+                               or _code_reply(more_results, pending_action.words_for_turn()))
                     await router2.finalize()
                     await tts_task2
                     await _deliver_tool_reply(outcome, channel, device, on_text, safety, heard, leaks_seen)

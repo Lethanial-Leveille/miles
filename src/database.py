@@ -1263,6 +1263,25 @@ def _migration_050_history_channel(conn):
     conn.execute("ALTER TABLE conversation_history ADD COLUMN channel TEXT")
 
 
+def _migration_051_timing_stage_columns(conn):
+    """Two more stages of a turn, the intent call and memory retrieval, so a slow
+    turn is broken down from the table and not from a journal. Additive and
+    nullable: rows written before stay NULL, and code that does not know the
+    columns keeps working because its INSERT names its own. The same shape as
+    046 and 050: a column that is already there is accepted and one of another
+    kind is refused."""
+    existing = {row[1].casefold(): row for row in conn.execute("PRAGMA table_info(timing_log)")}
+    for column in ("intent_ms", "retrieval_ms"):
+        row = existing.get(column)
+        if row is None:
+            conn.execute(f"ALTER TABLE timing_log ADD COLUMN {column} REAL")
+            continue
+        _, _, kind, required, default, primary_key = row
+        if (kind.upper() != "REAL" or required or primary_key
+                or (default is not None and str(default).strip().upper() != "NULL")):
+            raise sqlite3.OperationalError(f"Incompatible timing_log.{column} column")
+
+
 # The reply text of a finished request is kept a day, so a lost response can be
 # replayed, then erased. The row stays a week as proof the id was used, then goes.
 RECEIPT_REPLY_HOURS = 24
@@ -1420,6 +1439,7 @@ MIGRATIONS = [
     (48, _migration_048_task_skips),
     (49, _migration_049_receipt_expiry_columns),
     (50, _migration_050_history_channel),
+    (51, _migration_051_timing_stage_columns),
 ]
 
 # Migrations from this one on run inside one transaction with their version update.
@@ -2512,7 +2532,8 @@ def log_timing(turn_type, action_fired, transcript, speech_end_to_endpoint_ms,
                model=None, response=None, cache_read_tokens=None,
                cache_creation_tokens=None, first_sentence_ms=None,
                max_pause_ms=None, tool_ms=None, second_ttft_ms=None,
-               local_intent=False, bridge_ms=None, claude_head_start_ms=None):
+               local_intent=False, bridge_ms=None, claude_head_start_ms=None,
+               intent_ms=None, retrieval_ms=None):
     # Derived here rather than at every call site so the count and the text it
     # describes can never drift apart.
     response_words = len(response.split()) if response else None
@@ -2526,15 +2547,16 @@ def log_timing(turn_type, action_fired, transcript, speech_end_to_endpoint_ms,
             claude_ttft_ms, claude_total_ms, tts_ttfb_ms, tts_first_audio_ms,
             action_ms, total_perceived_ms, model, response, response_words,
             cache_read_tokens, cache_creation_tokens, first_sentence_ms, max_pause_ms,
-            tool_ms, second_ttft_ms, local_intent, bridge_ms, claude_head_start_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            tool_ms, second_ttft_ms, local_intent, bridge_ms, claude_head_start_ms,
+            intent_ms, retrieval_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (datetime.now().isoformat(), turn_type, int(action_fired), transcript,
          speech_end_to_endpoint_ms, transcribe_ms, verify_ms,
          claude_ttft_ms, claude_total_ms, tts_ttfb_ms, tts_first_audio_ms,
          action_ms, total_perceived_ms, model, response, response_words,
          cache_read_tokens, cache_creation_tokens, first_sentence_ms,
          max_pause_ms, tool_ms, second_ttft_ms, int(local_intent), bridge_ms,
-         claude_head_start_ms)
+         claude_head_start_ms, intent_ms, retrieval_ms)
     )
     conn.commit()
     conn.close()
