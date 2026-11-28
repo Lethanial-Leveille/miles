@@ -706,11 +706,25 @@ _LOOKUP_START = re.compile(
     r"give me (?:my|the|a summary)|list (?:my|the|all|what))\b", re.I)
 
 
+# A request worded as a question. "Is there a way to put lunch on my calendar" and
+# "any chance you can remember my locker code" ask for a change, so they are not reads.
+# "Can you tell me what is on my list" opens with a polite frame that is stripped first.
+_REQUEST_FRAME = re.compile(
+    r"\b(?:(?:could|can|would|will|may|might) (?:you|i|we)\b|is there (?:a way|any way)\b|any chance\b|"
+    r"would it be possible\b|i was wondering if\b|would you mind\b|"
+    r"do you think (?:you|i|we) (?:could|can|would|might)\b|how about (?:you|we)\b)", re.I)
+
+
 def is_read_request(utterance):
     """A question, or a request to be told something. The turn only reads, so a
-    tool that changes anything has no place in it."""
+    tool that changes anything has no place in it. A question worded as a request
+    for a change, and a read with a change added to it ("... and add milk"), are
+    not reads: those keep the tools they always had."""
     text = " ".join((utterance or "").split()).strip(" .!")
     text = re.sub(r"^(?:please|hey nova|nova)[, ]+", "", text, flags=re.I)
+    text = _POLITE_OPEN.sub("", text, count=1)
+    if _REQUEST_FRAME.search(text) or _COMPOUND.search(text):
+        return False
     return _asks_a_question(text) or bool(_LOOKUP_START.match(text))
 
 

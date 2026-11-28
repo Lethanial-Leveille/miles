@@ -27,6 +27,8 @@ LIST_TEXT = "Still to do today: Reading, Water the cactus, Stretching."
     "Is the dentist on Friday", "How's my workout today", "tell me what is on my list",
     "Tell me about my day", "show me my calendar", "Show me my tasks", "read me my list",
     "give me my schedule", "give me the weather", "list my tasks", "please show me my list",
+    "can you tell me what's on my list", "could you show me my calendar", "Please tell me what is on my list",
+    "do you remember my locker code",
 ])
 def test_a_question_or_a_lookup_is_a_read(text):
     assert task_intent.is_read_request(text)
@@ -37,6 +39,12 @@ def test_a_question_or_a_lookup_is_a_read(text):
     "delete the dentist event", "move my meeting to Thursday", "text mom I'm running late",
     "Can you cancel that actually", "tell me at five to call the bank", "remind me at five to call the bank",
     "set a timer for ten minutes", "add eggs to my grocery list", "could you add eggs to my list",
+    # A change worded as a question keeps the tools it always had.
+    "Is there a way to put lunch on my calendar", "Any chance you can remember my locker code",
+    "Do you think you could text Alex I'm late", "would you mind adding eggs to my list",
+    "would it be possible to move my meeting to Thursday", "How about you set a timer for five minutes",
+    # A read with a change added to it is not a read.
+    "what's on my list and add milk", "what is on my calendar then remind me at five",
 ])
 def test_a_request_to_change_something_is_not(text):
     assert not task_intent.is_read_request(text)
@@ -77,6 +85,20 @@ def test_a_read_is_offered_no_tool_above_read_including_timers(turn, text, devic
     assert names, "the read tools are still offered"
     assert _above_read(names) <= {"dismiss", "ignore", "stop"}, sorted(_above_read(names))
     assert not names & {"set_timer", "set_reminder", "cancel_reminder", "remember", "list_add", "task_add"}
+
+
+@pytest.mark.parametrize("text", [
+    "Is there a way to put lunch on my calendar", "Any chance you can remember my locker code",
+    "Do you think you could text Alex I'm late"])
+def test_a_change_worded_as_a_question_keeps_its_tools(turn, text):
+    asyncio.run(turn.run(text, [], intent=Intent("no_change")))
+    names = _offered_names(turn)
+    assert {"create_calendar_event", "delete_calendar_event"} <= names
+    assert not gate_hides_everything(turn)
+
+
+def gate_hides_everything(turn):
+    return not _above_read(_offered_names(turn))
 
 
 def test_the_read_tools_are_still_there(turn):
@@ -166,10 +188,12 @@ def _result(name, output, error=False, args=None):
     return {"block": block(name, args or {}), "output": output, "is_error": error}
 
 
-def test_read_outputs_are_the_successful_read_results_in_order():
+def test_read_outputs_are_the_successful_speakable_read_results_in_order():
     results = [_result("tasks_today", "A."), _result("cancel_reminder", "x", True), _result("get_weather", "B."),
-               _result("tasks_today", "", False), _result("list_show", "oops", True)]
-    assert brain._read_outputs(results) == ["A.", "B."]
+               _result("tasks_today", "", False), _result("list_show", "oops", True), _result("list_show", "C.")]
+    # get_weather is a read but its text is for the model, so it is not spoken as it stands.
+    assert brain._read_outputs(results) == ["A.", "C."]
+    assert brain.SPEAKABLE_READS == {"tasks_today", "list_show"}
 
 
 def test_the_answer_is_the_reads_only_for_a_read_gate_with_every_change_refused():
@@ -180,4 +204,15 @@ def test_the_answer_is_the_reads_only_for_a_read_gate_with_every_change_refused(
     assert brain._answer_from_reads(task_intent.no_change_gate(), refused, ["A."]) is None
     assert brain._answer_from_reads(None, refused, ["A."]) is None
     assert brain._answer_from_reads(gate, [_result("cancel_reminder", "done", False)], ["A."]) is None
-    assert len(brain._answer_from_reads(gate, refused, ["x" * 900])) == 700
+    assert brain._answer_from_reads(gate, refused, []) is None
+
+
+def test_a_long_answer_is_cut_at_a_sentence_end_not_in_a_word():
+    sentence = "Still to do today is the reading of the long book. "
+    text = sentence * 30
+    cut = brain._cut_at_sentence(text, 700)
+    assert len(cut) <= 700 and cut.endswith("book.") and cut == text[:len(cut)]
+    assert brain._cut_at_sentence("short.", 700) == "short."
+    # No sentence end to use: a word end, never half a word.
+    assert brain._cut_at_sentence("word " * 300, 700).endswith("word.")
+    assert len(brain._cut_at_sentence("word " * 300, 700)) <= 701

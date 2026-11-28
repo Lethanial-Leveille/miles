@@ -1236,11 +1236,18 @@ async def _dispatch_tools(blocks, model, tier, safety):
     return results
 
 
+# READ tools whose output is already a sentence written for the listener. Other reads
+# return text meant for the model (weather, calendar rows, health numbers), which is
+# not spoken as it stands.
+SPEAKABLE_READS = frozenset({"tasks_today", "list_show"})
+
+
 def _read_outputs(results):
-    """What the READ tools of one round returned, as the sentences they are."""
+    """What the speakable READ tools of one round returned, in order."""
     outputs = []
     for result in results:
-        if _tool_permission(result["block"]) is Permission.READ and not result["is_error"]:
+        if (result["block"].name in SPEAKABLE_READS and _tool_permission(result["block"]) is Permission.READ
+                and not result["is_error"]):
             output = result["output"]
             if isinstance(output, str) and output.strip():
                 outputs.append(output.strip())
@@ -1258,7 +1265,19 @@ def _answer_from_reads(gate, results, read_outputs):
     if any(not result["is_error"] for result in results
            if _tool_permission(result["block"]) is not Permission.READ):
         return None
-    return " ".join(dict.fromkeys(read_outputs))[:700]
+    return _cut_at_sentence(" ".join(dict.fromkeys(read_outputs)), 700)
+
+
+def _cut_at_sentence(text, limit):
+    """At most `limit` characters, ending at a sentence end when there is one, else at a word."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    for mark in (". ", "! ", "? "):
+        end = head.rfind(mark)
+        if end > limit // 3:
+            return head[:end + 1]
+    return head.rsplit(" ", 1)[0].rstrip(",;:") + "."
 
 
 def _code_reply(results, staged=None):
@@ -1525,7 +1544,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             # a task (a calendar write, remember, a text) is not a read and keeps `others`.
             safety.gate = task_intent.no_change_gate(
                 question=verdict.question,
-                read_only=verdict.question or task_intent.is_read_request(user_text))
+                read_only=task_intent.is_read_request(user_text))
     # Taken here, not inside build_request: consuming the alerts is a side
     # effect, and a speculative turn has to be able to build the same request
     # without one.
