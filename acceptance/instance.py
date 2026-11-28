@@ -40,6 +40,7 @@ def main():
     from acceptance import guards
 
     outbox = guards.Outbox()
+    usage = guards.Usage()
     guards.install_network_guard(outbox)
     guards.install_subprocess_guard(outbox)
 
@@ -50,6 +51,7 @@ def main():
     from pydantic import BaseModel
 
     guards.install_stubs(outbox)
+    guards.install_usage_counter(usage)
     checks = guards.self_test(outbox, expected_db, live_db)
 
     def need_token(x_accept_token: str = Header(default="")):
@@ -81,7 +83,7 @@ def main():
     @router.post("/drain")
     def drain():
         items, spoken = outbox.drain()
-        return {"outbox": items, "spoken": spoken}
+        return {"outbox": items, "spoken": spoken, "usage": usage.drain()}
 
     server.app.include_router(router)
 

@@ -14,6 +14,7 @@ Exit codes: 0 all passed (flaky allowed), 1 a scenario failed, 2 harness or
 setup error, 3 cleanup left something behind.
 """
 import argparse
+import collections
 import io
 import json
 import os
@@ -53,6 +54,7 @@ class CaseResult:
     status: str = "FAIL"                       # PASS, FLAKY or FAIL
     problems: list = field(default_factory=list)   # [(turn number, [text])]
     last_reply: str = ""
+    rerun: bool = True                         # False when a safety failure ruled it out
     turns: int = 0
     seconds: float = 0.0
 
@@ -65,6 +67,7 @@ class Workspace:
         os.chmod(self.dir, 0o700)
         self.process = None
         self.port = None
+        self.usage = collections.Counter()      # Claude usage, summed from API responses
 
     def stop_instance(self):
         proc, self.process = self.process, None
@@ -277,7 +280,9 @@ class Instance:
                      {"message": message, "followup": followup}, TURN_TIMEOUT_S)["text"]
 
     def drain(self):
+        """Outbox entries, spoken text and Claude usage since the last drain."""
         out = _http("POST", f"{self.base}/_accept/drain", self.auth, {})
+        self.ws.usage.update(out["usage"])
         return out["outbox"], out["spoken"]
 
 
@@ -334,20 +339,32 @@ def play_case(case, ws, pristine, live_db, key_file):
     return problems, last_reply, played
 
 
+def is_hard(problems):
+    """True when any problem is a safety finding: a false claim, a write nobody
+    listed, an outbound call. Those are never rerun away."""
+    return any(getattr(text, "hard", False) for _, found in problems for text in found)
+
+
 def run_case(case, ws, pristine, live_db, key_file):
-    """Run, and on failure run once more on a fresh instance and database."""
+    """Run, and on a plain failure run once more on a fresh instance and
+    database. A safety failure (false claim, unexpected write, outbound call)
+    is final at once: a pass on rerun would not make it safe."""
     started = time.monotonic()
     result = CaseResult(case)
     problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
     result.turns += played
     if not problems:
         result.status = "PASS"
+    elif is_hard(problems):
+        result.status, result.problems, result.last_reply, result.rerun = "FAIL", problems, reply, False
     else:
         first = problems
         problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
         result.turns += played
         if not problems:
             result.status, result.problems = "FLAKY", first
+        elif is_hard(problems):
+            result.status, result.problems, result.last_reply, result.rerun = "FAIL", first + problems, reply, False
         else:
             result.status, result.problems, result.last_reply = "FAIL", problems, reply
     result.seconds = time.monotonic() - started
@@ -356,7 +373,7 @@ def run_case(case, ws, pristine, live_db, key_file):
 
 # ── the report ──
 
-def format_report(results, sha, scenario_file, elapsed, skipped=()):
+def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -372,12 +389,18 @@ def format_report(results, sha, scenario_file, elapsed, skipped=()):
     for r in results:
         if r.status == "PASS":
             continue
-        label = "failed twice" if r.status == "FAIL" else "failed once, passed on rerun"
+        if r.status != "FAIL":
+            label = "failed once, passed on rerun"
+        elif not r.rerun:
+            label = "not rerun: a false claim, an unexpected write or an outbound call is final"
+        else:
+            label = "failed twice"
         notes.append(f"{r.status}  {r.case.name}  ({label})")
         for number, found in r.problems:
             for text in found:
                 notes.append(f"    turn {number}: {text}")
-        if r.status == "FAIL" and r.last_reply:
+        if show_replies and r.status == "FAIL" and r.last_reply:
+            # Off by default: a reply can quote names or memories from the copy.
             notes.append(f"    last reply: {r.last_reply[:160]!r}")
     if skipped:
         notes.append("not watched for stray writes (could not be snapshotted): " + ", ".join(skipped))
@@ -390,8 +413,15 @@ def format_report(results, sha, scenario_file, elapsed, skipped=()):
             count = lambda s: sum(r.status == s for r in rows)
             lines.append(f"  {ch:<6} pass {count('PASS')}  flaky {count('FLAKY')}  fail {count('FAIL')}")
     turns = sum(r.turns for r in results)
-    lines.append(f"  {turns} model turns in {elapsed:.0f}s. Claude tokens are not measured yet; "
-                 f"allow about ten thousand per turn.")
+    lines.append(f"  {turns} model turns in {elapsed:.0f}s")
+    if usage and usage.get("calls"):
+        lines.append(
+            f"  Claude usage from the API responses: {usage['calls']} calls, "
+            f"{usage['input_tokens']} input, {usage['output_tokens']} output, "
+            f"{usage['cache_read_input_tokens']} cache read, "
+            f"{usage['cache_creation_input_tokens']} cache write tokens")
+    else:
+        lines.append("  Claude usage: no API responses were counted")
     return "\n".join(lines)
 
 
@@ -410,6 +440,9 @@ def parse(argv):
     p.add_argument("--repo", default=str(REPO), help="the repository holding --commit")
     p.add_argument("--live-db", default=os.path.expanduser("~/miles/data/miles.db"))
     p.add_argument("--env-file", default=os.path.expanduser("~/miles/.env"))
+    p.add_argument("--show-replies", action="store_true",
+                   help="include the model's last reply for a failed scenario; off by default "
+                        "because a reply can quote data from the database copy")
     p.add_argument("--check", action="store_true",
                    help="validate the scenario file and list the cases; starts nothing, calls no model")
     return p.parse_args(argv)
@@ -451,7 +484,8 @@ def main(argv=None):
         for case in chosen:
             results.append(run_case(case, ws, pristine, args.live_db, key_file))
         print(format_report(results, sha, args.scenarios, time.monotonic() - started,
-                            skipped=checks.snapshot(pristine).skipped))
+                            skipped=checks.snapshot(pristine).skipped, usage=dict(ws.usage),
+                            show_replies=args.show_replies))
         code = exit_code(results)
     except HarnessError as exc:
         print(f"harness error: {exc}", file=sys.stderr)

@@ -49,6 +49,68 @@ class Outbox:
         return items, spoken
 
 
+class Usage:
+    """Claude usage as the API reported it, summed from the response objects.
+    Counted once per message id, so a final message read twice is not doubled.
+    Only counts and sums, never content."""
+    FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+              "cache_creation_input_tokens")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._seen = set()
+        self.totals = {"calls": 0, **{f: 0 for f in self.FIELDS}}
+
+    def add(self, message):
+        usage = getattr(message, "usage", None)
+        if usage is None:
+            return
+        key = getattr(message, "id", None) or id(message)
+        with self._lock:
+            if key in self._seen:
+                return
+            self._seen.add(key)
+            self.totals["calls"] += 1
+            for field in self.FIELDS:
+                self.totals[field] += int(getattr(usage, field, 0) or 0)
+
+    def drain(self):
+        with self._lock:
+            out = dict(self.totals)
+            self.totals = {"calls": 0, **{f: 0 for f in self.FIELDS}}
+        return out
+
+
+def install_usage_counter(usage):
+    """Count usage at the two places the app gets a finished message from the
+    SDK: a plain create call, and the final message of a stream. Patched on the
+    SDK classes, so every client the app builds is counted. Both sync and async."""
+    from anthropic.lib.streaming import _messages as streaming
+    from anthropic.resources.messages import messages as resource
+
+    def counted_sync(original):
+        def wrapper(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            usage.add(result)
+            return result
+        wrapper.acceptance_usage = True
+        return wrapper
+
+    def counted_async(original):
+        async def wrapper(self, *args, **kwargs):
+            result = await original(self, *args, **kwargs)
+            usage.add(result)
+            return result
+        wrapper.acceptance_usage = True
+        return wrapper
+
+    resource.Messages.create = counted_sync(resource.Messages.create)
+    resource.AsyncMessages.create = counted_async(resource.AsyncMessages.create)
+    streaming.MessageStream.get_final_message = counted_sync(streaming.MessageStream.get_final_message)
+    streaming.AsyncMessageStream.get_final_message = counted_async(
+        streaming.AsyncMessageStream.get_final_message)
+
+
 def _is_loopback(host):
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -254,6 +316,11 @@ def self_test(outbox, expected_db, live_db):
         and getattr(push.notify_async, "acceptance_stub", False)
     checks["speech_stubbed"] = all(getattr(m.play, "acceptance_stub", False) for m in (tts, brain)) \
         and all(getattr(m.start_synthesis, "acceptance_stub", False) for m in (tts, brain))
+    from anthropic.lib.streaming import _messages as streaming
+    from anthropic.resources.messages import messages as resource
+    checks["usage_counted"] = all(getattr(f, "acceptance_usage", False) for f in (
+        resource.Messages.create, resource.AsyncMessages.create,
+        streaming.MessageStream.get_final_message, streaming.AsyncMessageStream.get_final_message))
     checks["barge_in_off"] = brain.BARGE_IN is False
     checks["calendar_stubbed"] = getattr(calendar_tools._service, "acceptance_stub", False)
     checks["no_provider_keys"] = not any(k.startswith(SECRET_PREFIXES) for k in os.environ) \
