@@ -6,8 +6,8 @@ Nothing here has been run. Every step that touches the Pi, the Mac's launchd job
 
 | Repo | Branch | HEAD | Tests |
 |---|---|---|---|
-| backend | `feature/tutoring-phase4` | `a5fbe83` (code; this doc is committed after it) | 2921 passed, 6 skipped (baseline 2834) |
-| miles-evallo-mac | `feature/tutoring-phase4` | `5a048c9` | 577 passed (`test_evallo_tools.py` already failed to collect on main, it imports a Pi module) |
+| backend | `feature/tutoring-phase4` | `f771dfe` | 3062 passed, 6 skipped; harness unit tests 89 (1 skipped) |
+| miles-evallo-mac | `feature/tutoring-phase4` | `4db9a7e` | 583 passed, 1 failed: `test_no_file_in_the_repo_advises_copying_the_login_or_token` also fails on Mac main since the backup pull merge (scp/rsync in its files), not from this phase. `test_evallo_tools.py` needs the Pi source on the path and passes that way (6 passed) |
 | Nova | `feature/tutoring-phase4` | `f02b766` | route and decode checks pass, `xcodebuild` for the simulator succeeds |
 
 No migration. Schema stays 50. No database restore is ever needed for rollback.
@@ -33,6 +33,7 @@ Pi first (the routes must exist), then the phone build (so a push can be answere
 2. Fresh Pi backup: `~/miles/data/backups/miles-before-tutoring-followups-<YYYYMMDD-HHMMSS>.db`, copy to `~/miles-backups-private/` on the Mac, compare sha256 prefixes.
 3. Rehearse on a copy as for the last deploy (git archive to a temp dir, copy of the backup, `HOME` redirected, `MILES_DB_PATH` set, call `database.init_db()` and confirm it reports version 50, and run the new tests there).
 4. Record the Pi's current commit (`aa62372` at the last deploy) for rollback.
+5. Harness, before: on the Pi, against the currently deployed commit, `scripts/accept --commit <deployed sha> --scenarios acceptance/scenarios/tasks.toml` and the same with `--scenarios acceptance/scenarios/followups.toml`. Run followups.toml from the new branch's checkout (the scenario file and runner are new), with `--commit` set to the deployed sha. Expected before the deploy: the four route scenarios fail (the routes and kinds do not exist yet) and `followup-canceled-from-chat-is-refused` may fail too (the old tool still stages Canceled). Record the results as the baseline; this is not a blocker.
 
 ### Stage 1: Pi (needs your go ahead)
 
@@ -40,6 +41,7 @@ Pi first (the routes must exist), then the phone build (so a push can be answere
 2. On the Pi: `cd ~/miles && ./scripts/deploy.sh` (you run sudo). Follow the permanent Evallo restart procedure in `docs/ROADMAP.md`.
 3. Immediately kick the Mac's sessions push so the filter turns on (follow ups are refused while it is off): `launchctl kickstart -k gui/$(id -u)/com.lethanial.miles-evallo-sessions`, then check `logs/evallo_sessions.log`.
 4. Verify read only over SSH: service up, journal clean, `/approvals/...` routes answer 401 without a login, `evallo_filter` outcome is `active`, schema 50.
+5. Harness, after: `scripts/accept --commit f771dfe-or-the-merge-sha --scenarios acceptance/scenarios/tasks.toml` (nothing may regress against the baseline) and `--scenarios acceptance/scenarios/followups.toml`. All five scenarios must pass, including `followup-canceled-from-chat-is-refused`, which is the only one that uses the model and has never been run. The harness uses a copy of the live database, stubs every push and sends nothing to Evallo or the phone. If the chat scenario fails, stop and tell Lethanial before stage 2.
 
 Rollback: `git reset --hard <recorded commit>` on the Pi and `./scripts/deploy.sh`. Keep the database. Old code ignores the new approval kinds.
 
