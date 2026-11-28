@@ -109,6 +109,13 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
 
+class ChatLocation(BaseModel):
+    """Where he is, sent by the app with a message. Used for this turn only and
+    never stored: see turn_location. Bounded so a garbled fix is a 422."""
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 class ChatRequest(BaseModel):
     message: str
     # How the answer will be rendered, not which client sent it. "voice" means
@@ -120,6 +127,10 @@ class ChatRequest(BaseModel):
     conversation_id: UUID4 | None = None
     request_id: UUID4 | None = None
     proposal_receipt: UUID4 | None = None
+    # Optional. Weather uses it rounded to about a kilometre; only a distance
+    # question reads it as sent. Not part of the request fingerprint, so a retry
+    # from a different spot is still the same request and no receipt holds it.
+    location: ChatLocation | None = None
 
 class ChatResponse(BaseModel):
     response: str
@@ -212,11 +223,19 @@ def refresh(user: str = Depends(get_current_user)):
 
 # ── Core endpoints ──
 
+def request_fingerprint(body):
+    """What makes two chat requests the same request. The location is left out on
+    purpose: a retry from another spot is still the same request, and the fix
+    must not be kept in a receipt. Requests without one hash exactly as they did
+    before the field existed."""
+    return hashlib.sha256(body.model_dump_json(exclude={"location"}).encode()).hexdigest()
+
+
 def _app_chat_turn(body, user, **transport):
     identified = body.conversation_id is not None and body.request_id is not None
     if identified:
         request_id = body.request_id.hex
-        fingerprint = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+        fingerprint = request_fingerprint(body)
         prior = reserve_chat_request(user, request_id, fingerprint)
         if prior is not None:
             previous_fingerprint, reply, state = prior
@@ -236,7 +255,9 @@ def _app_chat_turn(body, user, **transport):
         body.message, device="app", channel=body.channel, actor=user,
         app_conversation=body.conversation_id.hex if identified else uuid4().hex,
         proposal_receipt=body.proposal_receipt.hex if body.proposal_receipt and identified else None,
-        allow_writes=identified, **transport)
+        allow_writes=identified,
+        location=(body.location.latitude, body.location.longitude) if body.location else None,
+        **transport)
     if identified and not cancelled.is_set():
         finish_chat_request(user, request_id, result.text)
     return result

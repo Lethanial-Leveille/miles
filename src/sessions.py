@@ -189,7 +189,21 @@ def public(session):
         "last_message_at": session["last_message_at"],
         "closed_at": session["closed_at"],
         "summary": session["summary"],
+        "progress": progress_of(session, session_type),
     }
+
+
+def progress_of(session, session_type):
+    """Counts for the session's day, read from the task rows each time. None
+    when the type has no progress, the session has no day, or the read fails:
+    progress is a display extra, and a failed read must not break the list."""
+    if session_type is None or session_type.progress is None or not session["for_day"]:
+        return None
+    try:
+        return session_type.progress(session)
+    except Exception as exc:
+        print(f"Session {session['id']} progress failed: {exc}", flush=True)
+        return None
 
 
 def text_of(content):

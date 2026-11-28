@@ -148,7 +148,7 @@ About 15 minutes after one of his Evallo sessions ends, Nova pushes "How did Ale
 
 ## Daily bug batch
 
-**Status:** standing. The bugs found in real use each day are batched and fixed together at Small tier. The first fix is W1 in [KNOWN_LIMITS.md](KNOWN_LIMITS.md) (a misclassified no_change turn can still say a false "Done").
+**Status:** standing. The bugs found in real use each day are batched and fixed together at Small tier. Batch of Nov 28 2026, piece A (backend only, `fix/bug-batch-a`, not merged): the first sentence claim scan (W1), session progress from live task rows, the history `channel` column confirmed, and location on an app turn. Piece B (Mac and Nova: cyan Approve buttons, approval card status line, one push per night, texts in his voice, progress refresh, Talk Mode, Liquid Glass, AlarmKit timers, sending location) waits for the tutoring follow ups to merge.
 
 ## Docs cleanup
 

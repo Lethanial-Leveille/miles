@@ -172,6 +172,18 @@ def test_the_summary_counts_come_from_the_table(db):
         "Tomorrow: 2 tasks, 1 must do, 0 blocks on the calendar.")
 
 
+def test_progress_is_counted_from_the_live_task_rows_each_time(db):
+    a = _add(db, "Lab report", TODAY)
+    b = _add(db, "Laundry", TODAY)
+    session = {"id": 1, "for_day": TODAY}
+    assert nr.progress(session) == {"done": 0, "skipped": 0, "moved": 0, "pending": 2, "total": 2}
+    # A task settled outside the session (the app, the voice) shows on the next read.
+    nr.update_task_status(a, "done", now=NOW)
+    assert nr.progress(session) == {"done": 1, "skipped": 0, "moved": 0, "pending": 1, "total": 2}
+    nr.update_task_status(b, "skipped", now=NOW)
+    assert nr.progress(session) == {"done": 1, "skipped": 1, "moved": 0, "pending": 0, "total": 2}
+
+
 def test_last_nights_summary_reaches_the_prompt(db):
     import sessions
     yesterday, _ = sessions.create("nightly_review", datetime(2026, 11, 23, 21, 30))

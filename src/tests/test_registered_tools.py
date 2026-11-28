@@ -28,6 +28,7 @@ from tools import Permission, permits, registry
 EXPECTED = {
     "get_weather":      (Permission.READ,    True),
     "get_system_state": (Permission.READ,    True),
+    "distance_from_here": (Permission.READ,  True),
     "set_timer":        (Permission.WRITE,   False),
     "set_reminder":     (Permission.WRITE,   False),
     "cancel_reminder":  (Permission.WRITE,   False),

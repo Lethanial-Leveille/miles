@@ -154,9 +154,17 @@ All need the normal login JWT (`get_current_user`). Errors use FastAPI's
   "opened_at": null,
   "last_message_at": "2026-11-24T21:30:04.120931",
   "closed_at": null,
-  "summary": null
+  "summary": null,
+  "progress": {"done": 1, "skipped": 0, "moved": 0, "pending": 2, "total": 3}
 }
 ```
+
+`progress` is added Nov 28 2026 (additive; an app that ignores it is unaffected). It is
+read from the live task rows for `for_day` every time the session is listed or
+opened, never from the transcript or the summary, so a task settled by voice or in
+another screen shows on the next read. It uses the same counts as the closing
+summary. It is `null` for a type with no progress, a session with no `for_day`, or
+a failed read. Nova refreshes it by reading the session again.
 
 `purpose` comes from the session type registry, not the table, and is never
 null: a row whose type is no longer registered shows its type name. `title`,

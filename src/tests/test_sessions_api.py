@@ -20,7 +20,7 @@ import sessions                                  # noqa: E402
 from conftest import text_block, tool_block      # noqa: E402
 
 SESSION_KEYS = {"id", "type", "title", "purpose", "status", "for_day", "created_at",
-                "opened_at", "last_message_at", "closed_at", "summary"}
+                "opened_at", "last_message_at", "closed_at", "summary", "progress"}
 MESSAGE_KEYS = {"id", "role", "text", "created_at"}
 
 
@@ -205,3 +205,33 @@ def test_purpose_is_never_null_for_an_unregistered_type(client, db):
     conn.close()
     listed = client.get("/sessions").json()["sessions"]
     assert [s["purpose"] for s in listed if s["type"] == "retired_type"] == ["retired_type"]
+
+
+def test_progress_follows_the_task_rows_on_every_read_and_never_the_model(client, db):
+    import nightly_review
+    _, body = _start(client)
+    sid, day = body["session"]["id"], body["session"]["for_day"]
+    first = client.get(f"/sessions/{sid}").json()["session"]["progress"]
+    task_id = db.add_task("Fake errand", scheduled_for=day)
+    after_add = client.get("/sessions").json()["sessions"][0]["progress"]
+    assert after_add["total"] == first["total"] + 1 and after_add["pending"] == first["pending"] + 1
+    nightly_review.update_task_status(task_id, "done")
+    after_done = client.get(f"/sessions/{sid}").json()["session"]["progress"]
+    assert after_done["done"] == first["done"] + 1 and after_done["pending"] == first["pending"]
+
+
+def test_progress_is_null_when_the_type_has_none_or_the_read_fails(client, db, monkeypatch):
+    import sqlite3
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.execute("INSERT INTO sessions (type, created_at) VALUES ('retired_type', '2026-11-24T20:00:00')")
+    conn.commit()
+    conn.close()
+    listed = client.get("/sessions").json()["sessions"]
+    assert [s["progress"] for s in listed if s["type"] == "retired_type"] == [None]
+    _, body = _start(client)
+    import nightly_review
+
+    def busy(day):
+        raise RuntimeError("db busy")
+    monkeypatch.setattr(nightly_review, "day_counts", busy)
+    assert client.get(f"/sessions/{body['session']['id']}").json()["session"]["progress"] is None

@@ -11,6 +11,7 @@ from database import due_reminders, complete_reminder
 import alerts
 import push
 import apple_keys
+import turn_location
 
 
 def _plural(amount, unit):
@@ -155,11 +156,17 @@ def fetch_weather(location=None):
     finished English paragraph carrying four facts, so Nova read the paragraph
     aloud, every time, whatever was asked. Telling her to be brief fought the
     data she was handed; changing the data is the lever that actually works."""
+    # A place he named wins. Otherwise the app's location for this turn, rounded
+    # to about a kilometre (never the precise fix), then the default city.
+    here = None if location else turn_location.coarse()
     location = location or DEFAULT_LOCATION
     if not apple_keys.configured():
         return {"error": "Weather is not set up: the Apple key is missing on the Pi."}
 
-    found = _geocode(location)
+    if here is not None:
+        found = (here[0], here[1], "where he is now")
+    else:
+        found = _geocode(location)
     if found is None:
         return {"error": f"Could not find location: {location}"}
 
@@ -206,8 +213,8 @@ def fetch_weather(location=None):
         # correctly refused to guess, asking him where every single time
         # instead of calling the tool.
         f"Location is optional. When he does not name one, omit the parameter "
-        f"and {DEFAULT_LOCATION}, where he lives during the school year, is "
-        f"used. Never ask him which place he means, even though his memories "
+        f"and the place the app says he is now is used when it shared one, "
+        f"else {DEFAULT_LOCATION}, where he lives during the school year. Never ask him which place he means, even though his memories "
         f"mention more than one: an unqualified weather question always means "
         f"{DEFAULT_LOCATION}, and asking spends a whole turn of his to learn "
         f"something already known. "
@@ -237,6 +244,41 @@ def fetch_weather(location=None):
 )
 def get_weather_tool(location=None):
     return fetch_weather(location)
+
+
+@tool(
+    name="distance_from_here",
+    description=(
+        "How far a named place is from where he is right now, in a straight "
+        "line, in miles. Call this only when he asks how far away something is "
+        "or how far he is from it. It needs the app's location for this turn; "
+        "when there is none it says so, and the answer is that you do not know "
+        "where he is. It is a straight line, not a drive, so never give a drive "
+        "time from it. Never say his coordinates."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "place": {"type": "string", "description": "The place's name, as he said it."},
+        },
+        "required": ["place"],
+    },
+    permission=Permission.READ,
+    returns_to_model=True,
+)
+def distance_from_here(place):
+    """The one tool that reads his precise fix. The result carries the place name
+    and miles only, because tool results are logged and a coordinate must not be."""
+    here = turn_location.precise()
+    if here is None:
+        return {"error": "I do not know where he is right now."}
+    if not apple_keys.configured():
+        return {"error": "Distances are not set up: the Apple key is missing on the Pi."}
+    found = _geocode(place)
+    if found is None:
+        return {"error": f"Could not find place: {place}"}
+    miles = turn_location.miles_between(here, (found[0], found[1]))
+    return {"place": found[2], "miles": round(miles, 1)}
 
 
 # ── Timer ──

@@ -66,6 +66,10 @@ class SessionType:
     reminder_body: str | None = None
     # What the app shows while each tool runs, sent as the stage event.
     stages: dict = field(default_factory=dict)
+    # Called with the session row whenever the app reads the session; returns
+    # its progress as counts read from the live task rows, or None. Never from
+    # the transcript or the summary, so a task he ticks off elsewhere shows.
+    progress: Callable[[dict], dict | None] | None = None
 
     @property
     def model(self) -> str:

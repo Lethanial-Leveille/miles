@@ -943,3 +943,12 @@ is local intent classification, which is not built. See `docs/BACKEND_TODO.md`.
 - Time to first token in the turn budget: [LATENCY.md](LATENCY.md)
 - What the transcript looked like before it reached here, and why a fragment is common: [AUDIO_PIPELINE.md](AUDIO_PIPELINE.md#whisper)
 - The tool use migration and its cache margin gate: [engineering decision log](ENGINEERING_HISTORY.md#native-tool-use-migration-aug-11-2026-in-progress)
+
+
+## Location on an app turn (Nov 28 2026)
+
+The app may send `location` (latitude, longitude) with a chat message. `src/turn_location.py` holds it in a context variable for that one turn. It is never written to the conversation history, the request receipts (the request fingerprint leaves it out, so a retry from another spot is still the same request), the tool log or the prompt. Weather reads it rounded to two decimals, about a kilometre, and only when he names no place. The `distance_from_here` tool is the only reader of the precise fix, returns a straight line distance in miles with the place name and no coordinates, and says it does not know where he is when the turn carried none. The voice device sends none, so voice weather still uses the default city.
+
+## The claim scan (Nov 28 2026)
+
+On a turn where no mutating tool ran, `voice_action_safety.claims_action` replaces a reply with "Nothing was changed." when its first sentence says a change was made: it opens with a claim word, or a claim word, a bare "done" or "all set" appears anywhere in the sentence ("Got it, stopped Reading"). A question, and a claim word after a negation or "already", are not claims. The acceptance harness uses the same rules on purpose. The reply is held to the end of its first sentence (or 240 characters, or the end of the reply) before any of it shows.

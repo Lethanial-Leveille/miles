@@ -985,18 +985,30 @@ _SUMMARY_INSTRUCTIONS = (
     "numbers beyond what the transcript says.")
 
 
-def summary_facts(for_day):
-    """The counts a summary starts with, from the table, never from the model."""
-    tomorrow = (_day(for_day) + datetime.timedelta(days=1)).isoformat()
+def day_counts(for_day):
+    """How the day's tasks stand right now, counted from the task rows. The
+    summary and the app's progress both use this, so the two always agree."""
     today_tasks = tasks_for_day(for_day, today=for_day)
     by_status = {s: sum(1 for t in today_tasks if t["status"] == s)
                  for s in ("done", "skipped", "moved", "pending")}
+    return {**by_status, "total": len(today_tasks)}
+
+
+def progress(session):
+    """The app's progress for a review: live counts for the session's day."""
+    return day_counts(session["for_day"])
+
+
+def summary_facts(for_day):
+    """The counts a summary starts with, from the table, never from the model."""
+    tomorrow = (_day(for_day) + datetime.timedelta(days=1)).isoformat()
+    counts = day_counts(for_day)
     planned = tasks_between(tomorrow, tomorrow)
     must_dos = sum(1 for t in planned if t["must_do"])
     blocks = sum(1 for t in planned if t["calendar_event_id"])
-    return (f"Today: {by_status['done']} done, {by_status['skipped']} skipped, "
-            f"{by_status['moved']} moved, {by_status['pending']} left open, of "
-            f"{_count(len(today_tasks), 'task', 'tasks')}. "
+    return (f"Today: {counts['done']} done, {counts['skipped']} skipped, "
+            f"{counts['moved']} moved, {counts['pending']} left open, of "
+            f"{_count(counts['total'], 'task', 'tasks')}. "
             f"Tomorrow: {_count(len(planned), 'task', 'tasks')}, "
             f"{_count(must_dos, 'must do', 'must dos')}, "
             f"{_count(blocks, 'block', 'blocks')} on the calendar.")
@@ -1032,4 +1044,5 @@ REVIEW = register_type(SessionType(
     reminder_body="Still open. Two minutes to plan tomorrow.",
     stages=STAGES,
     posts_messages=True,
+    progress=progress,
 ))

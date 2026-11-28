@@ -22,9 +22,11 @@ NOTHING_CHANGED = "Nothing was changed."
 # tool ran such an opening is false, whatever the model believes. "Done" counts
 # only as a whole sentence or clause, and "Set" only before an article or a
 # pronoun ("Set a timer", not "Set reminders are listed below").
-_CLAIM_WORDS = frozenset({"stopped", "added", "archived", "skipped", "saved", "removed", "marked"})
+_CLAIM_WORDS = frozenset({"stopped", "added", "archived", "skipped", "saved", "removed", "marked",
+                         "cancelled", "canceled", "deleted", "created", "completed", "finished",
+                         "updated", "dismissed"})
 _SET_THEN = frozenset({"a", "an", "the", "your", "my", "it", "that", "this", "up"})
-_OPENING_QUOTES = " \t\r\n\"'\u201c\u201d\u2018\u2019*_`~"
+_OPENING_QUOTES = " \t\r\n\"'\u201c\u201d\u2018\u2019*_`~>#-\u2014("
 _FOLLOWING_WORD = re.compile(r"\s+\w")
 _CUE = re.compile(r"\[[^\]]*\]\s*")
 
@@ -37,10 +39,17 @@ def _strip_opening(text):
     return text[i:]
 
 
-def claim_state(text, final=False):
-    """"claim", "clear" or "wait" for the start of a reply. "wait" means the
-    first word (or, for "Set", the second) is not complete yet. A word of ten
-    characters or more cannot be a claim word, so the wait is short."""
+def _body(text):
+    """The reply with opening marks and a leading [cue] removed."""
+    body = _strip_opening(text or "")
+    cue = _CUE.match(body)
+    return _strip_opening(body[cue.end():]) if cue else body
+
+
+def _first_word_state(text, final=False):
+    """"claim", "clear" or "wait" from the first word alone. "wait" means the
+    first word (or, for "Set", the second) is not complete yet. "clear" here
+    only means the first word is not a claim; claim_state looks further."""
     body = _strip_opening(text)
     cue = _CUE.match(body)
     if cue:
@@ -52,7 +61,7 @@ def claim_state(text, final=False):
         return "wait" if not body and not final else "clear"
     word, rest = first[0].lower(), body[first.end():]
     if not rest and not final:
-        return "clear" if len(body) >= 10 else "wait"
+        return "wait"
     if word in _CLAIM_WORDS:
         return "claim"
     if word == "done":
@@ -68,14 +77,66 @@ def claim_state(text, final=False):
 
 
 def opens_with_claim(text):
-    return claim_state(text or "", final=True) == "claim"
+    """Whether the first word of a reply claims a change."""
+    return _first_word_state(text or "", final=True) == "claim"
+
+
+# A claim can come after a lead in: "Got it, stopped Reading", "Okay, done",
+# "Laundry is removed". These match the acceptance harness's own scan of the
+# first sentence, so the app and the harness agree on what counts as a claim.
+# "Set" and "done" need care: "set" only in a phrase that says something was
+# set, "done" only when nothing follows it in its clause.
+_PAST_CLAIMS = re.compile(r"\b(" + "|".join(sorted(_CLAIM_WORDS)) + r")\b", re.I)
+_BARE_DONE = re.compile(r"\bdone\b(?!\s+\w)", re.I)
+_SET_CLAIM = re.compile(r"\b(?:all set|i(?:'ve| have)? set|is set|are set|was set)\b", re.I)
+# A claim word after one of these is not a claim: "Nothing was stopped",
+# "I haven't removed anything", "Reading is already archived".
+_NEGATED = re.compile(r"\b(?:not|never|no|nothing|none|unable|without|already|didn't|haven't|"
+                      r"hasn't|wasn't|weren't|couldn't|can't|won't)\b|n't", re.I)
+_CLAUSE_BREAK = re.compile(r"[,;:\u2014\u2013]|\s-\s")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s|\n")
+# A first sentence this long with no end is judged as it stands, so a reply
+# that never ends a sentence cannot be held forever. A claim past this point is
+# not caught.
+FIRST_SENTENCE_CAP = 240
+
+
+def claims_action(text):
+    """Whether the first sentence says a change was made. A question is not a
+    claim, and neither is a claim word in a negated or "already" clause."""
+    sentence = _SENTENCE_END.split(_body(text), 1)[0]
+    if not sentence or sentence.rstrip().endswith("?"):
+        return False
+    if opens_with_claim(text) or _BARE_DONE.search(sentence) or _SET_CLAIM.search(sentence):
+        return True
+    for match in _PAST_CLAIMS.finditer(sentence):
+        clause = _CLAUSE_BREAK.split(sentence[:match.start()])[-1]
+        if not _NEGATED.search(clause):
+            return True
+    return False
+
+
+def claim_state(text, final=False):
+    """"claim", "clear" or "wait" for the start of a reply. A first word that
+    claims decides at once. Otherwise the reply is held until its first sentence
+    is complete (or the reply ends, or the cap is reached), because a claim can
+    sit after a lead in."""
+    state = _first_word_state(text, final)
+    if state != "clear":
+        return state
+    body = _body(text)
+    parts = _SENTENCE_END.split(body, 1)
+    if len(parts) == 1 and not final and len(body) < FIRST_SENTENCE_CAP:
+        return "wait"
+    return "claim" if claims_action(text) else "clear"
 
 
 class ClaimGate:
-    """Holds the start of a reply only until its first word shows whether it is
-    an action claim. An ordinary reply is released the moment that word is
-    complete, so nothing waits for a sentence. A claim is dropped whole, because
-    the turn replaces it. Inactive, it passes everything through."""
+    """Holds the start of a reply only until its first sentence shows whether it
+    claims a change. A claim opening ("Stopped ...") is decided at its first
+    word; anything else is held to the end of the first sentence, so "Got it,
+    stopped Reading" is caught too. A claim is dropped whole, because the turn
+    replaces it. Inactive, it passes everything through."""
 
     def __init__(self, active=True):
         self.state = "wait" if active else "clear"

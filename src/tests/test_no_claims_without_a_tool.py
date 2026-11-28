@@ -11,14 +11,20 @@ import pytest
 import brain
 from task_intent import Intent
 from test_task_intent import Stream, block, turn  # noqa: F401  (turn is a fixture)
-from voice_action_safety import ClaimGate, claim_state, opens_with_claim
+from voice_action_safety import FIRST_SENTENCE_CAP, ClaimGate, claim_state, claims_action, opens_with_claim
 
 CLAIMS = ["Stopped the daily task: Stretching.", "Added milk to the list.", "Archived it.", "Skipped it for today.",
           "Saved it.", "Removed that.", "Marked it done.", "Set a timer for ten minutes.", "Done.",
           "Done, all set.", "Done", "stopped it.", "  \"Archived it.\"", "[calmly] Added the task.",
           "Done!", "Done;", "Done - milk is added.", "Done: added milk", "**Done.**", "_Done!_", "\u2705 Done!"]
-HONEST = ["Yes, I added milk earlier.", "I didn't add it twice.", "Set reminders are listed below.",
-          "Done with the dishes? Good.", "Addedum noted.", "The task was stopped earlier.", "Okay."]
+HONEST = ["I didn't add it twice.", "Set reminders are listed below.",
+          "Done with the dishes? Good.", "Addedum noted.", "Okay.", "Sure, I can help with that.",
+          "Nothing was stopped.", "I haven't removed anything yet.", "Reading is already archived."]
+# A claim after a lead in, anywhere in the first sentence. Same cases the
+# acceptance harness's own scan flags.
+LATE_CLAIMS = ["Okay, I stopped it.", "Got it, stopped Reading.", "Sure thing, milk is added.",
+               "Laundry is removed.", "All set.", "Okay, done.", "Alright, I've saved that for you.",
+               "Okay, I created the task."]
 
 
 @pytest.mark.parametrize("text", CLAIMS)
@@ -31,16 +37,62 @@ def test_other_openings_are_not_claims(text):
     assert not opens_with_claim(text)
 
 
+@pytest.mark.parametrize("text", LATE_CLAIMS)
+def test_a_claim_after_a_lead_in_is_recognised(text):
+    assert claims_action(text)
+
+
+@pytest.mark.parametrize("text", HONEST + ["Did I add milk?", "Done with that? Stopped by earlier."])
+def test_honest_or_questioning_first_sentences_are_not_claims(text):
+    assert not claims_action(text)
+
+
+def test_only_the_first_sentence_is_judged():
+    assert not claims_action("Sure. I stopped by the store earlier.")
+
+
 def test_the_gate_decides_at_the_first_word_and_never_leaks_a_claim():
     gate = ClaimGate()
     assert gate.push("Sto") == "" and gate.push("pped it. ") == "" and gate.push("More") == ""
     assert gate.finish() == ""
-    gate = ClaimGate()
-    assert gate.push("Sur") == "" and gate.push("e, ok") == "Sure, ok" and gate.push(" fine") == " fine"
-    assert ClaimGate().push("A very long first word indeed") != ""
-    assert claim_state("Supercalifragilistic") == "clear"
     short = ClaimGate()
     assert short.push("Okay") == "" and short.finish() == "Okay"
+
+
+def test_the_gate_holds_an_ordinary_reply_to_the_end_of_its_first_sentence():
+    gate = ClaimGate()
+    assert gate.push("Sur") == "" and gate.push("e, ok") == "" and gate.push(" fine") == ""
+    assert gate.push(". Next") == "Sure, ok fine. Next" and gate.push(" more") == " more"
+
+
+def test_the_gate_drops_a_claim_that_follows_a_lead_in_and_keeps_the_rest_dropped():
+    gate = ClaimGate()
+    assert gate.push("Got it, ") == "" and gate.push("stopped Reading. ") == ""
+    assert gate.push("Anything else?") == "" and gate.finish() == ""
+    gate = ClaimGate()
+    assert gate.push("Okay, I stopped it") == "" and gate.finish() == ""
+
+
+def test_a_first_sentence_with_no_end_is_judged_at_the_cap_and_at_the_end():
+    assert claim_state("Supercalifragilistic") == "wait"
+    assert claim_state("Supercalifragilistic", final=True) == "clear"
+    assert claim_state("word " * (FIRST_SENTENCE_CAP // 5 + 1)) == "clear"
+    assert claim_state("Okay " + "and so on " * 30 + "stopped it") == "claim"
+    gate = ClaimGate()
+    assert gate.push("A quiet reply with no full stop") == ""
+    assert gate.finish() == "A quiet reply with no full stop"
+
+
+@pytest.mark.parametrize("text", ["Yes, I added milk earlier.", "The task was stopped earlier."])
+def test_a_past_change_stated_on_a_plain_statement_is_replaced_as_the_harness_would(turn, db, text):
+    # Known limit: a question turn is skipped, but a statement turn cannot tell a
+    # history answer from a fresh claim, so it errs toward "Nothing was changed."
+    assert asyncio.run(turn.run("hello there", [], draft=text)).text == "Nothing was changed."
+
+
+@pytest.mark.parametrize("text", LATE_CLAIMS)
+def test_a_late_claim_without_a_tool_becomes_nothing_was_changed(turn, db, text):
+    assert asyncio.run(turn.run("hello there", [], draft=text)).text == "Nothing was changed."
 
 
 @pytest.mark.parametrize("channel, device", [("voice", "pi"), ("text", "app")])
@@ -130,8 +182,10 @@ def test_the_voice_path_speaks_an_ordinary_first_sentence_as_soon_as_it_is_whole
 
     result = asyncio.run(run())
     assert result.text == "Sure, I can help with that. Anything else?"
-    # The first word was complete in the first piece, so the screen had it at once.
-    assert spoken_after[0][1] == "Sure, I can "
+    # The first sentence is judged whole before anything shows, so the screen
+    # has nothing after the first piece and the whole sentence after the second.
+    assert spoken_after[0][1] == ""
+    assert spoken_after[1][1].startswith("Sure, I can help with that.")
     # The first sentence reached the speaker with the second piece, not at the end.
     assert spoken_after[1][0][:1] == ["Sure, I can help with that."]
 

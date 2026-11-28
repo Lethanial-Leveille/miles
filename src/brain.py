@@ -31,8 +31,9 @@ import phrasebank
 import resume
 import spoken_archive
 import task_intent
+import turn_location
 from voice_action_safety import (CONFIRM, NO_ACTION, NOTHING_CHANGED, PARALLEL_READS, ClaimGate, TurnSafety,
-                                 opens_with_claim)
+                                 claims_action)
 
 # Imported for its side effect: registering the tools. Without it the registry
 # is empty, the capability block is blank, and Nova silently has no
@@ -498,6 +499,7 @@ _STAGE_WORDS = {
     "set_session_status":      "Opening Evallo",
     "send_imessage":           "Drafting the text",
     "dismiss":                 None,
+    "distance_from_here":      "Checking the distance",
     "find_schedule_conflicts": "Looking for conflicts",
     "get_health_summary":      "Checking your Health data",
     "get_job_application":     "Opening that application",
@@ -1368,13 +1370,15 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
                          tier: str = "hokage", on_text=None, speculation=None,
                          named=False, conversation_start=None, followup=False,
                          *, actor=None, cancelled=None, delivery=None, app_conversation=None,
-                         proposal_receipt=None, allow_writes=True):
+                         proposal_receipt=None, allow_writes=True, location=None):
     safety = TurnSafety(user_text, cancelled or threading.Event(), allow_writes=allow_writes)
     safety.exchange_key = (device, actor)
     scope = (device, channel, actor, app_conversation if device == "app" else conversation_start)
     try:
-        with pending_action.committed_turn(scope, tier, user_text, safety.cancelled, delivery,
-                                           app=device == "app", receipt=proposal_receipt):
+        # His location, if the app sent one, lives for this turn only; see turn_location.
+        with turn_location.for_turn(*(location or (None, None))), \
+                pending_action.committed_turn(scope, tier, user_text, safety.cancelled, delivery,
+                                              app=device == "app", receipt=proposal_receipt):
             safety.expected_confirmation = pending_action.expects_confirmation()
             result = await _committed_turn(user_text, device, channel, tier, on_text, speculation,
                                            named, conversation_start, followup, safety)
@@ -1538,8 +1542,8 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             if forced:
                 first_kwargs["tool_choice"] = forced
     stream_source = replay if replay is not None else _claude().messages.stream(**first_kwargs)
-    # A reply that opens by claiming a change is held back only until its first
-    # word is complete; see voice_action_safety.ClaimGate.
+    # A reply that claims a change in its first sentence is held back until that
+    # sentence is complete; see voice_action_safety.ClaimGate.
     # A question or a read is answered with what happened earlier ("Added eggs at
     # seven"), so the claim check skips it. A bare statement is still checked.
     claims_checked = not task_intent._asks_a_question(user_text)
@@ -1798,7 +1802,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                     await tts_task2
                     raise RuntimeError("Unexpected tool after tool dispatch closed")
                 if not more_tools and not safety.cancelled.is_set():
-                    if claims_checked and not safety.used and opens_with_claim(round_text):
+                    if claims_checked and not safety.used and claims_action(round_text):
                         # Only reads ran, so "Stopped it" is false. The gate kept
                         # the claim off the speaker; the screen is told to drop it.
                         round_text = NOTHING_CHANGED
@@ -1908,7 +1912,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             _emit(on_text, "reset", "")
             accumulated = NO_ACTION
             _emit(on_text, "delta", accumulated)
-        elif claims_checked and not safety.cancelled.is_set() and opens_with_claim(accumulated):
+        elif claims_checked and not safety.cancelled.is_set() and claims_action(accumulated):
             # No tool ran at all, so a reply that opens with "Stopped" or "Added"
             # is false. The gate kept it off the speaker; the screen drops it.
             _emit(on_text, "reset", "")
@@ -1966,7 +1970,8 @@ def ask_nova(user_text: str, device: str = "pi",
              channel: str = "voice", tier: str = None, on_text=None,
              speculation=None, named=False,
              conversation_start=None, followup=False, *, actor=None, cancelled=None, delivery=None,
-             app_conversation=None, proposal_receipt=None, allow_writes=True) -> TurnResult:
+             app_conversation=None, proposal_receipt=None, allow_writes=True,
+             location=None) -> TurnResult:
     # None means "look it up", so a demotion set in one turn is in force on the
     # next without the caller having to thread it through.
     loop = _thread_loop()
@@ -1977,6 +1982,7 @@ def ask_nova(user_text: str, device: str = "pi",
                            speculation=speculation, named=named, followup=followup,
                            conversation_start=conversation_start, actor=actor, cancelled=cancelled,
                            delivery=delivery, app_conversation=app_conversation,
-                           proposal_receipt=proposal_receipt, allow_writes=allow_writes))
+                           proposal_receipt=proposal_receipt, allow_writes=allow_writes,
+                           location=location))
     finally:
         _cancel_leftovers(loop)

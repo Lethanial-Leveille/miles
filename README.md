@@ -246,8 +246,8 @@ Live at `https://miles.lethanial.com`.
 |----------|--------|------|
 | `/auth/login` | POST | No |
 | `/auth/refresh` | POST | Yes |
-| `/chat` | POST, request identity required for mutations | Yes |
-| `/chat/stream` | POST, server sent events with the same mutation identity | Yes |
+| `/chat` | POST, request identity required for mutations; optional `location` (latitude, longitude) for this turn only | Yes |
+| `/chat/stream` | POST, server sent events with the same mutation identity and the same optional `location` | Yes |
 | `/speak` | POST, returns mp3 | Yes |
 | `/memories` | GET, POST | Yes |
 | `/memories/{memory_id}` | PATCH, DELETE | Yes |

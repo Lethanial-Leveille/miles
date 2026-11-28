@@ -148,7 +148,9 @@ def test_the_reply_is_streamed_as_it_is_written(turn):
     events = []
     result, _ = turn("text", _FakeStream(["Twelve credits", " is full time."]),
                      on_text=lambda kind, text: events.append((kind, text)))
-    assert events == [("delta", "Twelve credits"), ("delta", " is full time.")]
+    # The first sentence is judged whole before it shows (the claim gate), so a
+    # one sentence reply arrives as one delta, not word by word.
+    assert events == [("delta", "Twelve credits is full time.")]
     # The deltas are what she wrote; the reply returned (and sent as done, which
     # replaces them on screen) is that text tidied by screen_text.
     assert result.text == "12 credits is full time."
