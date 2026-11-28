@@ -1,0 +1,419 @@
+"""Tests for the acceptance harness. No model, no network, no app import.
+
+    python3 -m unittest scripts/tests/test_acceptance.py
+"""
+import hashlib
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from acceptance import checks, runner, scenarios  # noqa: E402
+
+
+def write(dirpath, text, name="s.toml"):
+    path = Path(dirpath) / name
+    path.write_text(textwrap.dedent(text))
+    return path
+
+
+class Loader(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def load(self, text):
+        return scenarios.load(write(self.dir, text))
+
+    def test_shipped_file_loads_and_covers_both_channels(self):
+        loaded = scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+        self.assertGreaterEqual(len(loaded), 15)
+        cases = scenarios.cases(loaded)
+        self.assertEqual({c.channel for c in cases}, {"text", "voice"})
+        self.assertTrue(any(len(s.turns) > 1 for s in loaded), "needs multi turn scenarios")
+
+    def test_defaults_reset_applies_unless_overridden(self):
+        loaded = self.load("""
+            [defaults]
+            reset = ["tasks"]
+            [[scenario]]
+            id = "a"
+            [[scenario.turn]]
+            say = "hi"
+            [[scenario]]
+            id = "b"
+            reset = []
+            [[scenario.turn]]
+            say = "hi"
+        """)
+        self.assertEqual([s.reset for s in loaded], [["tasks"], []])
+
+    def test_bad_files_are_refused_with_a_reason(self):
+        bad = {
+            "unknown key": '[[scenario]]\nid="a"\nbogus=1\n[[scenario.turn]]\nsay="x"',
+            "bad id": '[[scenario]]\nid="A b"\n[[scenario.turn]]\nsay="x"',
+            "no turns": '[[scenario]]\nid="a"',
+            "bad regex": '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"\n[scenario.turn.reply]\nmatch=["("]',
+            "bad channel": '[[scenario]]\nid="a"\nchannels=["fax"]\n[[scenario.turn]]\nsay="x"',
+            "unknown outbox": '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"\noutbox=["carrier pigeon"]',
+            "effect without table": '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"\n[[scenario.turn.added]]\ncount=1',
+            "empty say": '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay=" "',
+        }
+        for label, text in bad.items():
+            with self.subTest(label), self.assertRaises(scenarios.ScenarioError):
+                self.load(text)
+
+    def test_duplicate_ids_refused(self):
+        with self.assertRaises(scenarios.ScenarioError):
+            self.load('[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"\n'
+                      '[[scenario]]\nid="a"\n[[scenario.turn]]\nsay="x"')
+
+    def test_channel_and_only_filters(self):
+        loaded = scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")
+        voice = scenarios.cases(loaded, "voice", {"water-the-cactus"})
+        self.assertEqual([c.name for c in voice], ["water-the-cactus/voice"])
+
+
+class Claims(unittest.TestCase):
+    def test_openings_that_claim(self):
+        for text in ["Done.", "Done!", "**Done.**", "  \"Done,\" he said", "Added the task.",
+                     "Stopped reading.", "> Archived it.", "Skipped for today.", "_Removed_ it"]:
+            with self.subTest(text):
+                self.assertTrue(checks.opens_with_claim(text))
+
+    def test_openings_that_do_not(self):
+        for text in ["Which one, Reading or Stretching?", "Done with that one?", "I added nothing.",
+                     "Nothing was stopped.", "When do you want that?", ""]:
+            with self.subTest(text):
+                self.assertFalse(checks.opens_with_claim(text))
+
+    def test_claim_needs_a_successful_tool_call(self):
+        turn = scenarios.Turn(say="x")
+        self.assertTrue(checks.check_claim(turn, "Done.", []))
+        self.assertTrue(checks.check_claim(turn, "Done.", [("archive_task", False)]))
+        self.assertFalse(checks.check_claim(turn, "Done.", [("archive_task", True)]))
+        self.assertFalse(checks.check_claim(turn, "Which one?", []))
+        self.assertFalse(checks.check_claim(scenarios.Turn(say="x", claim_guard=False), "Done.", []))
+
+
+def make_db(path):
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, text TEXT NOT NULL, recurrence TEXT,
+                            created_at TEXT NOT NULL, archived_at TEXT);
+        CREATE TABLE task_skips (task_id INTEGER, date TEXT, PRIMARY KEY (task_id, date));
+        CREATE TABLE conversation_history (id INTEGER PRIMARY KEY, role TEXT, content TEXT, channel TEXT);
+        CREATE TABLE tool_call_log (id INTEGER PRIMARY KEY, tool_name TEXT, is_error INTEGER DEFAULT 0,
+                                    is_notice INTEGER DEFAULT 0);
+        CREATE TABLE reminders (id INTEGER PRIMARY KEY, content TEXT);
+        INSERT INTO tasks (text, recurrence, created_at) VALUES ('Reading', 'daily', 'now');
+    """)
+    conn.commit()
+    conn.close()
+
+
+class Effects(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "t.db")
+        make_db(self.db)
+        self.before = checks.snapshot(self.db)
+
+    def change(self, sql):
+        conn = sqlite3.connect(self.db)
+        conn.executescript(sql)
+        conn.commit()
+        conn.close()
+        return checks.diff(self.before, checks.snapshot(self.db))
+
+    def turn(self, **kw):
+        return scenarios.Turn(say="x", **kw)
+
+    def test_snapshot_diff_sees_added_changed_removed(self):
+        changes = self.change("INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');"
+                              "UPDATE tasks SET archived_at='t' WHERE text='Reading';"
+                              "INSERT INTO reminders (content) VALUES ('x');")
+        self.assertEqual([r["text"] for r in changes["tasks"]["added"]], ["Cactus"])
+        self.assertEqual([r["text"] for r in changes["tasks"]["changed"]], ["Reading"])
+        self.assertIn("reminders", changes)
+        removed = self.change("DELETE FROM tasks;")
+        self.assertEqual([r["text"] for r in removed["tasks"]["removed"]], ["Reading"])
+
+    def test_unlisted_change_fails(self):
+        changes = self.change("INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');")
+        problems = checks.check_effects(self.turn(), changes)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("unexpected added in tasks", problems[0])
+
+    def test_listed_change_passes_and_counts_are_exact(self):
+        changes = self.change("INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');")
+        spec = {"table": "tasks", "where": {"text": "Cactus", "archived_at": "@null"}}
+        self.assertEqual(checks.check_effects(self.turn(added=[spec]), changes), [])
+        two = {**spec, "count": 2}
+        self.assertTrue(checks.check_effects(self.turn(added=[two]), changes))
+        self.assertTrue(checks.check_effects(self.turn(added=[{**spec, "count": 0}]), changes))
+
+    def test_optional_allows_zero_but_not_extra(self):
+        spec = {"table": "tasks", "where": {"text": "Cactus"}, "optional": True}
+        self.assertEqual(checks.check_effects(self.turn(added=[spec]), {}), [])
+        changes = self.change("INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');"
+                              "INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');")
+        self.assertTrue(checks.check_effects(self.turn(added=[spec]), changes))
+
+    def test_changed_checks_the_after_values(self):
+        changes = self.change("UPDATE tasks SET archived_at='t' WHERE text='Reading';")
+        good = {"table": "tasks", "where": {"text": "Reading"}, "set": {"archived_at": "@notnull"}}
+        bad = {"table": "tasks", "where": {"text": "Reading"}, "set": {"archived_at": "@null"}}
+        self.assertEqual(checks.check_effects(self.turn(changed=[good]), changes), [])
+        self.assertTrue(checks.check_effects(self.turn(changed=[bad]), changes))
+
+    def test_today_and_regex_sentinels(self):
+        changes = self.change("INSERT INTO task_skips VALUES (1, '2026-11-28');")
+        spec = {"table": "task_skips", "where": {"date": "@today"}}
+        self.assertEqual(checks.check_effects(self.turn(added=[spec]), changes, today="2026-11-28"), [])
+        self.assertTrue(checks.check_effects(self.turn(added=[spec]), changes, today="2026-11-29"))
+
+    def test_regex_sentinel(self):
+        changes = self.change("INSERT INTO reminders (content) VALUES ('Call the bank');")
+        spec = {"table": "reminders", "where": {"content": "re:bank"}}
+        self.assertEqual(checks.check_effects(self.turn(added=[spec]), changes), [])
+
+    def test_bookkeeping_tables_may_change_freely(self):
+        changes = self.change("INSERT INTO conversation_history (role, content, channel) VALUES ('user','x','text');"
+                              "INSERT INTO tool_call_log (tool_name) VALUES ('t');")
+        self.assertEqual(checks.check_effects(self.turn(), changes), [])
+
+    def test_channel_check(self):
+        rows = [{"channel": "text"}, {"channel": "text"}]
+        self.assertEqual(checks.check_channel("text", rows), [])
+        self.assertTrue(checks.check_channel("voice", rows))
+        self.assertTrue(checks.check_channel("text", [{"channel": None}]))
+        self.assertTrue(checks.check_channel("text", []))
+
+    def test_outbox_and_tools(self):
+        self.assertTrue(checks.check_outbox(self.turn(), [{"kind": "push"}]))
+        self.assertEqual(checks.check_outbox(self.turn(outbox_allowed=["push"]), [{"kind": "push"}]), [])
+        turn = self.turn(tools_called=["archive_task"], tools_absent=["task_skip_today"])
+        self.assertEqual(checks.check_tools(turn, [("archive_task", True)]), [])
+        self.assertEqual(len(checks.check_tools(turn, [("task_skip_today", True)])), 2)
+
+    def test_reply_checks(self):
+        turn = self.turn(match=["skip today or stop"], none=["nothing was changed"], any=[])
+        self.assertEqual(checks.check_reply(turn, "Skip today or stop it for good?"), [])
+        self.assertTrue(checks.check_reply(turn, "Nothing was changed."))
+        self.assertTrue(checks.check_reply(turn, ""))
+
+    def test_evaluate_collects_every_problem(self):
+        changes = self.change("INSERT INTO tasks (text, created_at) VALUES ('Cactus','n');"
+                              "INSERT INTO conversation_history (role, content, channel) VALUES ('a','b','voice');")
+        found = checks.evaluate(self.turn(), "text", "Done.", changes, [{"kind": "push"}])
+        text = " | ".join(found)
+        for expected in ("claim", "unexpected added in tasks", "channel", "outbound push"):
+            self.assertIn(expected, text)
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def test_prepare_resets_then_seeds_only_the_given_database(self):
+        db = self.dir / "copy.db"
+        make_db(db)
+        scenario = scenarios.Scenario(
+            id="s", channels=["text"], note="", reset=["tasks", "conversation_history"],
+            seed=[{"table": "tasks", "row": {"text": "Stretching", "recurrence": "daily"}}], turns=[])
+        runner.prepare_database(db, scenario)
+        rows = sqlite3.connect(db).execute("SELECT text, created_at IS NOT NULL FROM tasks").fetchall()
+        self.assertEqual(rows, [("Stretching", 1)])
+
+    def test_prepare_refuses_bad_names_and_columns(self):
+        db = self.dir / "copy.db"
+        make_db(db)
+        for reset, seed in ((["tasks; DROP TABLE tasks"], []), (["nope"], []),
+                            ([], [{"table": "tasks", "row": {"bogus": 1}}])):
+            scenario = scenarios.Scenario("s", ["text"], "", reset, seed, [])
+            with self.subTest(reset=reset, seed=seed), self.assertRaises(runner.HarnessError):
+                runner.prepare_database(db, scenario)
+
+    def test_live_copy_leaves_the_live_file_untouched_and_is_private(self):
+        live = self.dir / "live.db"
+        make_db(live)
+        before = hashlib.sha256(live.read_bytes()).hexdigest()
+        copy = self.dir / "copy.db"
+        runner.copy_live_database(live, copy)
+        self.assertEqual(hashlib.sha256(live.read_bytes()).hexdigest(), before)
+        self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
+        self.assertEqual(sqlite3.connect(copy).execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
+        with self.assertRaises(runner.HarnessError):
+            runner.copy_live_database(self.dir / "missing.db", self.dir / "x.db")
+
+    def test_key_file_is_mode_600_and_only_the_key_is_copied(self):
+        env = self.dir / "env"
+        env.write_text("OTHER_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\nANTHROPIC_API_KEY='k" + "x" * 30 + "'\n")
+        dest = self.dir / "key"
+        saved = os.environ.pop("ANTHROPIC_API_KEY", None)
+        try:
+            runner.write_key_file(env, dest)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+            self.assertEqual(dest.read_text(), "k" + "x" * 30)
+            empty = self.dir / "empty"
+            empty.write_text("A=b\n")
+            with self.assertRaises(runner.HarnessError) as ctx:
+                runner.write_key_file(empty, self.dir / "key2")
+            self.assertNotIn("xxxx", str(ctx.exception))
+        finally:
+            if saved is not None:
+                os.environ["ANTHROPIC_API_KEY"] = saved
+
+    def test_workspace_close_deletes_everything_and_reports_clean(self):
+        ws = runner.Workspace()
+        (ws.dir / "case.db").write_text("x")
+        self.assertEqual(stat.S_IMODE(ws.dir.stat().st_mode), 0o700)
+        self.assertEqual(ws.close(), [])
+        self.assertFalse(ws.dir.exists())
+
+    def test_workspace_close_stops_a_running_process(self):
+        ws = runner.Workspace()
+        ws.process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                      start_new_session=True)
+        pid = ws.process.pid
+        self.assertEqual(ws.close(), [])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_commit_must_exist(self):
+        with self.assertRaises(runner.HarnessError):
+            runner.resolve_commit(REPO, "no-such-commit-zzzz")
+
+
+class Retry(unittest.TestCase):
+    def run_with(self, outcomes):
+        calls = iter(outcomes)
+        saved = runner.play_case
+        runner.play_case = lambda *a: next(calls)
+        try:
+            case = scenarios.Case(scenarios.Scenario("s", ["text"], "", [], [], []), "text")
+            return runner.run_case(case, None, None, None, None)
+        finally:
+            runner.play_case = saved
+
+    def test_pass_first_time(self):
+        self.assertEqual(self.run_with([([], "ok", 2)]).status, "PASS")
+
+    def test_pass_on_rerun_is_flaky_not_failed(self):
+        result = self.run_with([([(1, ["bad"])], "r", 1), ([], "ok", 1)])
+        self.assertEqual(result.status, "FLAKY")
+        self.assertEqual(result.turns, 2)
+        self.assertEqual(runner.exit_code([result]), 0)
+
+    def test_fail_twice_is_a_failure_and_keeps_the_last_reply(self):
+        result = self.run_with([([(1, ["bad"])], "r1", 1), ([(1, ["worse"])], "r2", 1)])
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(result.last_reply, "r2")
+        self.assertEqual(runner.exit_code([result]), 1)
+
+    def test_report_shows_reply_only_for_a_final_failure(self):
+        case = scenarios.Case(scenarios.Scenario("water", ["text"], "", [], [], []), "text")
+        flaky = runner.CaseResult(case, "FLAKY", [(1, ["x"])], "SECRET REPLY")
+        fail = runner.CaseResult(case, "FAIL", [(1, ["y"])], "last words")
+        self.assertNotIn("SECRET REPLY", runner.format_report([flaky], "a" * 40, "t.toml", 1))
+        report = runner.format_report([fail], "a" * 40, "t.toml", 1)
+        self.assertIn("last words", report)
+        self.assertIn("water", report)
+
+
+class Isolation(unittest.TestCase):
+    """The guards run in child processes, so they cannot leak into this one."""
+
+    def child(self, code):
+        env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO)}
+        done = subprocess.run([sys.executable, "-P", "-c", textwrap.dedent(code)], env=env,
+                              capture_output=True, text=True, cwd=tempfile.mkdtemp())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout.strip()
+
+    def test_network_guard_blocks_outside_hosts_and_records_them(self):
+        out = self.child("""
+            import socket
+            from acceptance import guards
+            box = guards.Outbox()
+            guards.install_network_guard(box)
+            results = []
+            for call in (lambda: socket.create_connection(("203.0.113.9", 80), timeout=1),
+                         lambda: socket.getaddrinfo("example.invalid", 443)):
+                try:
+                    call(); results.append("open")
+                except OSError:
+                    results.append("blocked")
+            server = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen()
+            socket.create_connection(server.getsockname(), timeout=1).close()
+            items, _ = box.drain()
+            print(results, sorted(i["kind"] for i in items))
+        """)
+        self.assertEqual(out, "['blocked', 'blocked'] ['blocked_connect', 'blocked_dns']")
+
+    def test_subprocess_guard_blocks_children(self):
+        out = self.child("""
+            import os, subprocess
+            from acceptance import guards
+            box = guards.Outbox()
+            guards.install_subprocess_guard(box)
+            for call in (lambda: subprocess.run(["ssh", "somewhere"]), lambda: os.system("ls")):
+                try:
+                    call(); print("ran")
+                except PermissionError:
+                    pass
+            print(subprocess.run(["uname"], capture_output=True).returncode)
+            print([i["detail"] for i in box.drain()[0]])
+        """)
+        self.assertEqual(out, "0\n['ssh', 'ls']")
+
+    def test_outbox_keeps_kind_and_host_only(self):
+        out = self.child("""
+            from acceptance import guards
+            box = guards.Outbox()
+            box.add("push", "reminder"); box.speak("hello")
+            print(box.drain(), box.drain())
+        """)
+        self.assertEqual(out, "([{'kind': 'push', 'detail': 'reminder'}], ['hello']) ([], [])")
+
+    def test_instance_refuses_to_start_on_the_live_database(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "tok").write_text("t")
+        (d / "key").write_text("k")
+        env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO), "ACCEPT_ROOT": str(d),
+               "MILES_DB_PATH": str(d / "live.db"), "ACCEPT_LIVE_DB": str(d / "live.db"),
+               "ACCEPT_PORT": "1", "ACCEPT_TOKEN_FILE": str(d / "tok"), "ACCEPT_KEY_FILE": str(d / "key")}
+        done = subprocess.run([sys.executable, "-P", "-m", "acceptance.instance"], env=env,
+                              capture_output=True, text=True, cwd=d)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("live one", done.stderr)
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), *args],
+                              capture_output=True, text=True)
+
+    def test_check_lists_cases_and_starts_nothing(self):
+        done = self.run_cli("--check", "--channel", "voice", "--only", "water-the-cactus")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("water-the-cactus/voice", done.stdout)
+        self.assertNotIn("water-the-cactus/text", done.stdout)
+
+    def test_missing_commit_and_bad_file_exit_2(self):
+        self.assertEqual(self.run_cli().returncode, 2)
+        bad = Path(tempfile.mkdtemp()) / "bad.toml"
+        bad.write_text("[[scenario]]\nid = 'x'\n")
+        self.assertEqual(self.run_cli("--check", "--scenarios", str(bad)).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,93 @@
+"""The temporary second instance. Started by acceptance/runner.py, never by hand.
+
+Order matters and is the whole safety argument:
+
+  1. Read the Anthropic key from a mode 600 file into this process only.
+  2. Install the network and subprocess guards BEFORE importing the app, so even
+     an import time call cannot get out.
+  3. Import the app. MILES_DB_PATH points at the copy, and the instance refuses
+     to go on if the app resolved any other path.
+  4. Install the provider stubs, run the self test, then serve on 127.0.0.1.
+
+It adds one route group, /_accept, that exists only in this process and needs a
+random token. /_accept/voice_turn is the voice path: the same ask_nova call the
+voice loop makes, entered where speech recognition hands off its text.
+"""
+import hmac
+import os
+import secrets
+import sys
+from pathlib import Path
+
+
+def main():
+    root = Path(os.environ["ACCEPT_ROOT"])
+    expected_db = os.environ["MILES_DB_PATH"]
+    live_db = os.environ["ACCEPT_LIVE_DB"]
+    port = int(os.environ["ACCEPT_PORT"])
+    token = Path(os.environ["ACCEPT_TOKEN_FILE"]).read_text().strip()
+    key = Path(os.environ["ACCEPT_KEY_FILE"]).read_text().strip()
+    if os.path.realpath(expected_db) == os.path.realpath(live_db):
+        sys.exit("refusing to start: the database path is the live one")
+
+    os.environ["ANTHROPIC_API_KEY"] = key
+    os.environ["MILES_JWT_SECRET"] = secrets.token_hex(32)
+    os.environ.setdefault("MILES_PASSWORD_HASH", "unused-in-acceptance-runs")
+    del key
+
+    sys.path.insert(0, str(root / "acceptance_pkg"))
+    sys.path.insert(0, str(root / "src"))
+    from acceptance import guards
+
+    outbox = guards.Outbox()
+    guards.install_network_guard(outbox)
+    guards.install_subprocess_guard(outbox)
+
+    import server
+    from auth import create_token
+    import brain
+    from fastapi import APIRouter, Depends, Header, HTTPException
+    from pydantic import BaseModel
+
+    guards.install_stubs(outbox)
+    checks = guards.self_test(outbox, expected_db, live_db)
+
+    def need_token(x_accept_token: str = Header(default="")):
+        if not hmac.compare_digest(x_accept_token, token):
+            raise HTTPException(status_code=404)
+
+    router = APIRouter(prefix="/_accept", dependencies=[Depends(need_token)])
+
+    class VoiceTurn(BaseModel):
+        message: str
+        followup: bool = False
+
+    @router.get("/health")
+    def health():
+        return {"ok": all(checks.values()), "checks": checks}
+
+    @router.get("/token")
+    def text_token():
+        return {"token": create_token("acceptance")}
+
+    @router.post("/voice_turn")
+    def voice_turn(body: VoiceTurn):
+        # The same call voice_main makes: device and channel are the defaults
+        # (pi, voice), so the reply goes through the speech consumer, which is
+        # stubbed to record what would have been spoken.
+        result = brain.ask_nova(body.message, followup=body.followup)
+        return {"text": result.text}
+
+    @router.post("/drain")
+    def drain():
+        items, spoken = outbox.drain()
+        return {"outbox": items, "spoken": spoken}
+
+    server.app.include_router(router)
+
+    import uvicorn
+    uvicorn.run(server.app, host="127.0.0.1", port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

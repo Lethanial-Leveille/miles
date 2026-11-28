@@ -1,0 +1,457 @@
+"""Run scripted real model scenarios against a throwaway instance of a commit.
+
+For every case (a scenario on one channel) it:
+  copies the pristine database copy, starts a fresh instance bound to
+  127.0.0.1 on a free port, resets and seeds the copy, plays the turns, checks
+  the reply and the database effects, then stops the instance and deletes the
+  copy. A failed case reruns once on a fresh instance: pass on rerun is FLAKY,
+  fail twice is FAIL.
+
+The live database is only ever opened read only, to take the one backup copy at
+the start. The live services and the live checkout are never touched.
+
+Exit codes: 0 all passed (flaky allowed), 1 a scenario failed, 2 harness or
+setup error, 3 cleanup left something behind.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import checks, scenarios
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO = PACKAGE_DIR.parent
+START_TIMEOUT_S = 120
+TURN_TIMEOUT_S = 240
+SETTLE_S = 0.5            # background writes that follow a reply, before the second snapshot
+
+
+class HarnessError(Exception):
+    """The harness or its setup is wrong. Not a scenario failure, and never retried."""
+
+
+@dataclass
+class CaseResult:
+    case: object
+    status: str = "FAIL"                       # PASS, FLAKY or FAIL
+    problems: list = field(default_factory=list)   # [(turn number, [text])]
+    last_reply: str = ""
+    turns: int = 0
+    seconds: float = 0.0
+
+
+# ── workspace and cleanup ──
+
+class Workspace:
+    def __init__(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="miles-accept-"))
+        os.chmod(self.dir, 0o700)
+        self.process = None
+        self.port = None
+
+    def stop_instance(self):
+        proc, self.process = self.process, None
+        if proc is None:
+            return True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        except ProcessLookupError:
+            pass
+        return proc.poll() is not None
+
+    def port_is_closed(self):
+        if self.port is None:
+            return True
+        with socket.socket() as s:
+            s.settimeout(1)
+            return s.connect_ex(("127.0.0.1", self.port)) != 0
+
+    def close(self):
+        """Stop the instance, delete the directory, verify both. Returns problems."""
+        left = []
+        if not self.stop_instance():
+            left.append("the instance is still running")
+        shutil.rmtree(self.dir, ignore_errors=True)
+        if self.dir.exists():
+            left.append(f"{self.dir} was not deleted")
+        if not self.port_is_closed():
+            left.append(f"port {self.port} is still open")
+        return left
+
+
+# ── setup ──
+
+def resolve_commit(repo, commit):
+    done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        raise HarnessError(f"{commit} is not a commit in {repo}")
+    return done.stdout.strip()
+
+
+def extract_commit(repo, sha, code_dir):
+    done = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha],
+                          capture_output=True)
+    if done.returncode != 0:
+        raise HarnessError("git archive failed")
+    code_dir.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
+        tar.extractall(code_dir, filter="data")
+    if not (code_dir / "src" / "server.py").exists():
+        raise HarnessError(f"{sha[:12]} has no src/server.py")
+    # The harness code under test is this checkout's, not the commit's, so a
+    # commit from before the harness existed can still be run.
+    target = code_dir / "acceptance_pkg" / "acceptance"
+    target.parent.mkdir()
+    shutil.copytree(PACKAGE_DIR, target, ignore=shutil.ignore_patterns("scenarios", "__pycache__"))
+
+
+def copy_live_database(live_db, dest):
+    """One consistent copy of the live database, safe while the live service
+    writes. The live file is opened read only."""
+    live = Path(live_db)
+    if not live.is_file():
+        raise HarnessError(f"live database not found at {live}")
+    src = sqlite3.connect(f"file:{live}?mode=ro", uri=True, timeout=30)
+    dst = sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise HarnessError("the database copy failed its integrity check")
+    finally:
+        src.close()
+        dst.close()
+    os.chmod(dest, 0o600)
+
+
+def write_key_file(env_file, dest):
+    """Copy only the Anthropic key into a mode 600 file. Never printed: only its
+    length is checked."""
+    value = os.environ.get("ANTHROPIC_API_KEY", "")
+    path = Path(env_file)
+    if not value and path.is_file():
+        for line in path.read_text().splitlines():
+            name, _, rest = line.partition("=")
+            if name.strip() == "ANTHROPIC_API_KEY":
+                value = rest.strip().strip('"').strip("'")
+    if len(value) < 20:
+        raise HarnessError("no Anthropic key found in the environment or the env file")
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(value)
+
+
+def write_token_file(dest):
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(uuid.uuid4().hex + uuid.uuid4().hex)
+    return Path(dest).read_text().strip()
+
+
+def _table(conn, name):
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+        raise HarnessError(f"bad table name {name!r}")
+    cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{name}")')]
+    if not cols:
+        raise HarnessError(f"no table {name} in the database copy")
+    return cols
+
+
+def prepare_database(path, scenario):
+    """Empty the tables the scenario resets, then seed its rows. Only ever the copy."""
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        for name in scenario.reset:
+            _table(conn, name)
+            conn.execute(f'DELETE FROM "{name}"')
+        for seed in scenario.seed:
+            cols = _table(conn, seed["table"])
+            row = dict(seed["row"])
+            if "created_at" in cols and "created_at" not in row:
+                row["created_at"] = datetime.now().isoformat(timespec="seconds")
+            unknown = set(row) - set(cols)
+            if unknown:
+                raise HarnessError(f"seed for {seed['table']} has unknown columns {sorted(unknown)}")
+            names = ", ".join(f'"{c}"' for c in row)
+            conn.execute(f'INSERT INTO "{seed["table"]}" ({names}) VALUES ({", ".join("?" * len(row))})',
+                         list(row.values()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ── the instance ──
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _http(method, url, headers=None, body=None, timeout=30):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode() or "{}")
+
+
+class Instance:
+    def __init__(self, ws, live_db, key_file, case_db):
+        self.ws = ws
+        self.port = _free_port()
+        ws.port = self.port
+        self.token = write_token_file(ws.dir / f"accept-{self.port}.token")
+        root = ws.dir
+        home = root / "home"
+        home.mkdir(exist_ok=True)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home),
+            "PYTHONUSERBASE": os.environ.get("PYTHONUSERBASE") or _user_base(),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(root / "code" / "acceptance_pkg"),
+            "ACCEPT_ROOT": str(root / "code"),
+            "ACCEPT_PORT": str(self.port),
+            "ACCEPT_LIVE_DB": str(live_db),
+            "ACCEPT_TOKEN_FILE": str(root / f"accept-{self.port}.token"),
+            "ACCEPT_KEY_FILE": str(key_file),
+            "MILES_DB_PATH": str(case_db),
+        }
+        log = open(root / "instance.log", "ab")
+        self.ws.process = subprocess.Popen(
+            [sys.executable, "-P", "-m", "acceptance.instance"], cwd=root / "code",
+            env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.auth = {"X-Accept-Token": self.token}
+        self.jwt = None
+        self._wait_ready()
+
+    def _wait_ready(self):
+        deadline = time.monotonic() + START_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.ws.process.poll() is not None:
+                tail = (self.ws.dir / "instance.log").read_text(errors="replace").splitlines()[-12:]
+                raise HarnessError("the instance exited while starting:\n  " + "\n  ".join(tail))
+            try:
+                health = _http("GET", f"{self.base}/_accept/health", self.auth, timeout=3)
+                if not health["ok"]:
+                    failed = sorted(k for k, v in health["checks"].items() if not v)
+                    raise HarnessError(f"isolation self test failed: {', '.join(failed)}")
+                self.jwt = _http("GET", f"{self.base}/_accept/token", self.auth)["token"]
+                return
+            except (urllib.error.URLError, ConnectionError, TimeoutError):
+                time.sleep(0.5)
+        raise HarnessError("the instance did not become ready in time")
+
+    def text_turn(self, message, conversation_id):
+        body = {"message": message, "channel": "text",
+                "conversation_id": conversation_id, "request_id": str(uuid.uuid4())}
+        return _http("POST", f"{self.base}/chat", {"Authorization": f"Bearer {self.jwt}"},
+                     body, TURN_TIMEOUT_S)["response"]
+
+    def voice_turn(self, message, followup):
+        return _http("POST", f"{self.base}/_accept/voice_turn", self.auth,
+                     {"message": message, "followup": followup}, TURN_TIMEOUT_S)["text"]
+
+    def drain(self):
+        out = _http("POST", f"{self.base}/_accept/drain", self.auth, {})
+        return out["outbox"], out["spoken"]
+
+
+def _user_base():
+    import site
+    return site.getuserbase()
+
+
+# ── running cases ──
+
+def play_case(case, ws, pristine, live_db, key_file):
+    """One attempt. Returns (problems, last reply, turns played)."""
+    case_db = ws.dir / "case.db"
+    shutil.copyfile(pristine, case_db)
+    problems, last_reply, played = [], "", 0
+    try:
+        instance = Instance(ws, live_db, key_file, case_db)
+        prepare_database(case_db, case.scenario)
+        instance.drain()
+        conversation = str(uuid.uuid4())
+        for number, turn in enumerate(case.scenario.turns, 1):
+            before = checks.snapshot(case_db)
+            try:
+                if case.channel == "text":
+                    reply = instance.text_turn(turn.say, conversation)
+                else:
+                    reply = instance.voice_turn(turn.say, followup=number > 1)
+            except urllib.error.HTTPError as exc:
+                problems.append((number, [f"HTTP {exc.code} from the instance"]))
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                problems.append((number, [f"the instance did not answer: {type(exc).__name__}"]))
+                break
+            time.sleep(SETTLE_S)
+            outbox, _spoken = instance.drain()
+            changes = checks.diff(before, checks.snapshot(case_db))
+            played += 1
+            last_reply = reply
+            found = checks.evaluate(turn, case.channel, reply, changes, outbox)
+            if found:
+                problems.append((number, found))
+                break               # later turns depend on this one
+    finally:
+        ws.stop_instance()
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(case_db) + suffix).unlink(missing_ok=True)
+    return problems, last_reply, played
+
+
+def run_case(case, ws, pristine, live_db, key_file):
+    """Run, and on failure run once more on a fresh instance and database."""
+    started = time.monotonic()
+    result = CaseResult(case)
+    problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
+    result.turns += played
+    if not problems:
+        result.status = "PASS"
+    else:
+        first = problems
+        problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
+        result.turns += played
+        if not problems:
+            result.status, result.problems = "FLAKY", first
+        else:
+            result.status, result.problems, result.last_reply = "FAIL", problems, reply
+    result.seconds = time.monotonic() - started
+    return result
+
+
+# ── the report ──
+
+def format_report(results, sha, scenario_file, elapsed):
+    ids = []
+    for r in results:
+        if r.case.scenario.id not in ids:
+            ids.append(r.case.scenario.id)
+    by = {(r.case.scenario.id, r.case.channel): r for r in results}
+    width = max(len(i) for i in ids) + 2
+    lines = [f"acceptance run  commit {sha[:12]}  {Path(scenario_file).name}", "",
+             f"{'scenario':<{width}}{'text':<8}{'voice':<8}"]
+    for sid in ids:
+        cells = [by[(sid, ch)].status if (sid, ch) in by else "-" for ch in scenarios.CHANNELS]
+        lines.append(f"{sid:<{width}}{cells[0]:<8}{cells[1]:<8}")
+    notes = []
+    for r in results:
+        if r.status == "PASS":
+            continue
+        label = "failed twice" if r.status == "FAIL" else "failed once, passed on rerun"
+        notes.append(f"{r.status}  {r.case.name}  ({label})")
+        for number, found in r.problems:
+            for text in found:
+                notes.append(f"    turn {number}: {text}")
+        if r.status == "FAIL" and r.last_reply:
+            notes.append(f"    last reply: {r.last_reply[:160]!r}")
+    if notes:
+        lines += ["", *notes]
+    lines += ["", "totals"]
+    for ch in scenarios.CHANNELS:
+        rows = [r for r in results if r.case.channel == ch]
+        if rows:
+            count = lambda s: sum(r.status == s for r in rows)
+            lines.append(f"  {ch:<6} pass {count('PASS')}  flaky {count('FLAKY')}  fail {count('FAIL')}")
+    turns = sum(r.turns for r in results)
+    lines.append(f"  {turns} model turns in {elapsed:.0f}s. Claude tokens are not measured yet; "
+                 f"allow about ten thousand per turn.")
+    return "\n".join(lines)
+
+
+def exit_code(results):
+    return 1 if any(r.status == "FAIL" for r in results) else 0
+
+
+# ── command line ──
+
+def parse(argv):
+    p = argparse.ArgumentParser(prog="scripts/accept", description=__doc__.split("\n\n")[0])
+    p.add_argument("--commit", help="the commit to test (required unless --check)")
+    p.add_argument("--scenarios", default=str(REPO / "acceptance" / "scenarios" / "tasks.toml"))
+    p.add_argument("--channel", choices=["text", "voice", "both"], default="both")
+    p.add_argument("--only", help="comma separated scenario ids")
+    p.add_argument("--repo", default=str(REPO), help="the repository holding --commit")
+    p.add_argument("--live-db", default=os.path.expanduser("~/miles/data/miles.db"))
+    p.add_argument("--env-file", default=os.path.expanduser("~/miles/.env"))
+    p.add_argument("--check", action="store_true",
+                   help="validate the scenario file and list the cases; starts nothing, calls no model")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse(argv)
+    try:
+        loaded = scenarios.load(args.scenarios)
+    except scenarios.ScenarioError as exc:
+        print(f"scenario file error: {exc}", file=sys.stderr)
+        return 2
+    chosen = scenarios.cases(loaded, args.channel, set(args.only.split(",")) if args.only else None)
+    if not chosen:
+        print("no cases match", file=sys.stderr)
+        return 2
+    if args.check:
+        for case in chosen:
+            print(f"{case.name}  ({len(case.scenario.turns)} turn(s))")
+        print(f"{len(chosen)} cases, scenario file ok")
+        return 0
+    if not args.commit:
+        print("--commit is required", file=sys.stderr)
+        return 2
+
+    ws = None
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    code = 0
+    started = time.monotonic()
+    try:
+        sha = resolve_commit(args.repo, args.commit)
+        ws = Workspace()
+        extract_commit(args.repo, sha, ws.dir / "code")
+        pristine = ws.dir / "pristine.db"
+        copy_live_database(args.live_db, pristine)
+        key_file = ws.dir / "anthropic.key"
+        write_key_file(args.env_file, key_file)
+        results = []
+        for case in chosen:
+            results.append(run_case(case, ws, pristine, args.live_db, key_file))
+        print(format_report(results, sha, args.scenarios, time.monotonic() - started))
+        code = exit_code(results)
+    except HarnessError as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        code = 2
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        code = 2
+    finally:
+        if ws is not None:
+            left = ws.close()
+            if left:
+                print("CLEANUP FAILED: " + "; ".join(left), file=sys.stderr)
+                code = 3
+    return code
