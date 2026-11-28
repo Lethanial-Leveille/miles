@@ -1,6 +1,6 @@
 # Tutoring session follow ups (contract, revision 2)
 
-Large tier. Approved by Lethanial on Nov 28 2026 with the decisions below. ROADMAP name: "Tutoring session follow ups", placed ahead of the queue by him. (The roadmap's existing "Phase 4: directions" is a different item.)
+Large tier. Approved by the owner on Nov 28 2026 with the decisions below. ROADMAP name: "Tutoring session follow ups", placed ahead of the queue by him. (The roadmap's existing "Phase 4: directions" is a different item.)
 
 ## What it does
 

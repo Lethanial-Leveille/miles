@@ -156,11 +156,22 @@ def _public(row):
     return d
 
 
-def check_status_payload(payload, dedupe_key, now):
-    """Validate an evallo_status proposal. Raises ValueError with the reason.
-    The id must be one of his verified sessions and the filter must be active:
-    after a Pi restart the filter is off until the Mac pushes again, so a
-    proposal then is refused and the Mac simply tries on its next run."""
+# The only payload fields an evallo_status request keeps (exception E1). Anything
+# else the caller sends, such as the ignored "suggestion" seam, is dropped.
+STATUS_FIELDS = ("session_id", "first_name", "start", "end", "options")
+# The Mac asks about sessions that ended 15 minutes to 6 hours ago (contract).
+MIN_AGE = timedelta(minutes=15)
+MAX_AGE = timedelta(hours=6)
+
+
+def check_status_payload(payload, dedupe_key, now, new=True):
+    """Validate an evallo_status proposal and return the clean payload (only
+    STATUS_FIELDS). Raises ValueError with the reason. The id must be one of his
+    verified sessions and the filter must be active: after a Pi restart the
+    filter is off until the Mac pushes again, so a proposal then is refused and
+    the Mac simply tries on its next run. This runs on every proposal, a repeat
+    included. The session's age (15 minutes to 6 hours, by the Pi's clock) is
+    checked only when a new request would be created."""
     payload = payload or {}
     sid = payload.get("session_id")
     if not isinstance(sid, str) or not evallo_filter.SESSION_ID.match(sid):
@@ -183,11 +194,18 @@ def check_status_payload(payload, dedupe_key, now):
         moments.append(moment)
     if moments[1] <= moments[0]:
         raise ValueError("The session must end after it starts.")
+    if new:
+        age = now - moments[1]
+        if age < MIN_AGE:
+            raise ValueError("The session has not ended 15 minutes ago yet.")
+        if age >= MAX_AGE:
+            raise ValueError("The session ended more than 6 hours ago.")
     state = evallo_filter.load_state()
     if state.outcome(now) != "active":
         raise ValueError("The Evallo filter is not active, so no session can be verified yet.")
     if sid not in state.ids:
         raise ValueError("That session is not in his verified set.")
+    return {k: payload[k] for k in STATUS_FIELDS}
 
 
 def propose(kind, summary, text, chat_name, payload=None, dedupe_key=None, now=None):
@@ -203,11 +221,15 @@ def propose(kind, summary, text, chat_name, payload=None, dedupe_key=None, now=N
         if (payload or {}).get("parts") is not None:
             check_parts(text, payload["parts"])
     if kind == "evallo_status":
-        # An existing row (even a skipped one) is answered below without
-        # re-validating, but a new one must pass every check.
-        existing = _by_key(dedupe_key)
-        if existing is None:
-            check_status_payload(payload, dedupe_key, now)
+        # Every proposal is checked, a repeat of an existing row included, so a
+        # restart that cleared the verified set cannot be used to get a push.
+        # No text or chat belongs to this kind, and the stored payload and
+        # summary come from the validated fields only.
+        if text or chat_name:
+            raise ValueError("A session status request has no text or chat.")
+        payload = check_status_payload(payload, dedupe_key, now,
+                                       new=_by_key(dedupe_key) is None)
+        summary = f"{payload['first_name']}'s session"
     if kind == "reschedule_offer":
         raise ValueError("A reschedule offer is made by the Pi, never proposed.")
     return _insert(kind, summary, text, chat_name, payload, dedupe_key, now)
@@ -388,10 +410,19 @@ def choose(approval_id, choice, now=None):
                          "WHERE id = ?", (_iso(now), json.dumps(payload), approval_id))
             _event(conn, row, SKIPPED, detail="choice=No", now=now)
         else:
-            # Yes: win the row first (status done), then add the task. The task
-            # write uses its own connection, so it cannot sit inside this one;
-            # if it fails the row is marked failed and the error is raised, so
-            # he sees nothing was added instead of a silent success.
+            # Yes: the task, the done status and the audit row are ONE
+            # transaction (the task write borrows this connection), so a crash
+            # can never leave "task added" with no task. If the task cannot be
+            # written the whole transaction is undone, then the row is marked
+            # failed in a second one, so he sees nothing was added.
+            try:
+                database.add_task(f"Reschedule {payload['first_name']}'s session",
+                                  now=datetime.now(), scheduled_for=database.task_day(),
+                                  conn=conn)
+            except Exception as exc:
+                conn.rollback()
+                _mark_failed(row, approval_id, exc, now)
+                raise ApprovalError(500, "The task could not be added.") from exc
             conn.execute("UPDATE approvals SET status = 'done', decided_at = ?, finished_at = ?, "
                          "payload = ?, result = 'task added' WHERE id = ?",
                          (_iso(now), _iso(now), json.dumps(payload), approval_id))
@@ -399,27 +430,28 @@ def choose(approval_id, choice, now=None):
         conn.commit()
     finally:
         conn.close()
-    if row["kind"] == "reschedule_offer" and choice == "Yes":
-        try:
-            database.add_task(f"Reschedule {payload['first_name']}'s session",
-                              now=datetime.now(), scheduled_for=database.task_day())
-        except Exception as exc:
-            conn = _conn()
-            try:
-                conn.execute("UPDATE approvals SET status = 'failed', result = ? WHERE id = ?",
-                             (f"task not added: {type(exc).__name__}", approval_id))
-                _event(conn, row, FAILED, detail=f"task not added: {type(exc).__name__}", now=now)
-                conn.commit()
-            finally:
-                conn.close()
-            raise ApprovalError(500, "The task could not be added.") from exc
-    return get(approval_id)
+    return get(approval_id, now)
+
+
+def _mark_failed(row, approval_id, exc, now):
+    conn = _immediate()
+    try:
+        detail = f"task not added: {type(exc).__name__}"
+        conn.execute("UPDATE approvals SET status = 'failed', result = ? WHERE id = ? "
+                     "AND status = 'pending'", (detail, approval_id))
+        _event(conn, row, FAILED, detail=detail, now=now)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def claim_approved(kinds=None, now=None):
     """Approved, unexpired requests, each handed out exactly once."""
     now = _now(now)
-    conn = _conn()
+    # The write lock is taken before the select, so two overlapping claims queue
+    # up and the second finds nothing left; each update is also conditional on
+    # the row still being approved, and only rows this call won are returned.
+    conn = _immediate()
     try:
         _expire_due(conn, now)
         rows = conn.execute(
@@ -430,8 +462,11 @@ def claim_approved(kinds=None, now=None):
                 continue
             if row["kind"] == "reschedule_offer":
                 continue        # a Pi only task add, never handed to the Mac
-            conn.execute("UPDATE approvals SET status = 'claimed', claimed_at = ? WHERE id = ?",
-                         (_iso(now), row["id"]))
+            won = conn.execute("UPDATE approvals SET status = 'claimed', claimed_at = ? "
+                               "WHERE id = ? AND status = 'approved'",
+                               (_iso(now), row["id"])).rowcount
+            if won != 1:
+                continue
             _event(conn, row, "claimed", now=now)
             out.append(_public(row))
         conn.commit()
@@ -442,12 +477,14 @@ def claim_approved(kinds=None, now=None):
 
 def report(approval_id, ok, result="", now=None):
     now = _now(now)
-    conn = _conn()
+    conn = _immediate()
     try:
         row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
         if row is None:
+            conn.rollback()
             raise ApprovalError(404, "No such request.")
         if row["status"] != CLAIMED:
+            conn.rollback()
             raise ApprovalError(409, f"That request is {row['status']}, not claimed.")
         new = DONE if ok else FAILED
         conn.execute("UPDATE approvals SET status = ?, finished_at = ?, result = ? WHERE id = ?",
@@ -483,7 +520,7 @@ def _offer_reschedule(conn, row, now):
     _event(conn, new, "proposed", now=now)
 
 
-def offer_for(approval_id):
+def offer_for(approval_id, now=None):
     """The reschedule offer a reported Canceled created, if its push is still due."""
     conn = _conn()
     try:
@@ -495,7 +532,20 @@ def offer_for(approval_id):
                              (f"reschedule_offer:{sid}",)).fetchone()
     finally:
         conn.close()
-    return _public(offer) if offer and needs_push(_public(offer)) else None
+    return _public(offer) if offer and needs_push(_public(offer), now) else None
+
+
+def unpushed_offers(now=None):
+    """Pending, unexpired follow up requests whose push was never accepted. The
+    watchdog sends these again, so a push that failed after the Evallo write was
+    confirmed (APNs took none, or the Pi restarted) is not lost with the report."""
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT * FROM approvals WHERE kind = 'reschedule_offer' "
+                            "AND status = 'pending' ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    return [r for r in map(_public, rows) if needs_push(r, now)]
 
 
 def events(limit=100):
@@ -566,23 +616,65 @@ def push_words(row):
     return "Approve?", row["summary"], APPROVAL_CATEGORY
 
 
-def notify_new(row):
+# A sender holds the right to push one request for this long. A sender that died
+# mid send (a restart) is forgotten after it, so the push is tried again.
+RESERVE_FOR = timedelta(minutes=2)
+
+
+def _reserve_push(row, now):
+    """Take the right to push this request, atomically: refused if a push was
+    accepted, or another sender reserved it and has neither finished nor timed
+    out. The reservation is an audit event, so no schema change is needed."""
+    conn = _immediate()
+    try:
+        last = conn.execute(
+            "SELECT event, at FROM approval_events WHERE approval_id = ? AND event IN "
+            "('push_reserved', 'push_released', 'pushed') ORDER BY id DESC LIMIT 1",
+            (row["id"],)).fetchone()
+        if last is not None:
+            if last["event"] == "pushed":
+                conn.rollback()
+                return False
+            if last["event"] == "push_reserved" and \
+                    datetime.fromisoformat(last["at"]) + RESERVE_FOR > now:
+                conn.rollback()
+                return False
+        _event(conn, row, "push_reserved", now=now)
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def _finish_push(row, event, now):
+    conn = _conn()
+    try:
+        _event(conn, row, event, now=now)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def notify_new(row, now=None):
     """Push one request to the phone with its buttons on the lock screen.
     The buttons are the app's notification category; tapping one opens the app
     on that request (it never approves from the lock screen blind). A push APNs
     accepted is recorded as a 'pushed' event, so a request whose push never went
-    out is sent again (needs_push)."""
+    out is sent again (needs_push). Only one sender at a time may push a request
+    (_reserve_push): a second caller while one is in flight sends nothing and
+    returns 0. A rejected or failed send releases the reservation."""
     import push
+    now = _now(now)
+    if not _reserve_push(row, now):
+        return 0
     title, body, category = push_words(row)
-    sent = push.notify(title, body, kind="approval",
-                       data={"kind": "approval", "approval_id": row["id"],
-                             "expires_at": row["expires_at"]},
-                       category=category, collapse_id=f"approval-{row['id']}")
-    if sent >= 1:
-        conn = _conn()
-        try:
-            _event(conn, row, "pushed")
-            conn.commit()
-        finally:
-            conn.close()
+    try:
+        sent = push.notify(title, body, kind="approval",
+                           data={"kind": "approval", "approval_id": row["id"],
+                                 "expires_at": row["expires_at"]},
+                           category=category, collapse_id=f"approval-{row['id']}")
+    except BaseException:
+        _finish_push(row, "push_released", now)
+        raise
+    _finish_push(row, "pushed" if sent >= 1 else "push_released", now)
     return sent

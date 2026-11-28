@@ -346,44 +346,87 @@ def check(now=None):
         pushed.extend(_followup_alerts(conn, now))
     finally:
         conn.close()
+    _retry_offer_pushes(now)
     return pushed
+
+
+def _followup_due(row, now):
+    """(event, title, body) if this approval row needs a follow up alert now, else
+    None. It looks only at the row, so it can be asked again on a fresh read."""
+    if row["kind"] != "evallo_status" or row["status"] not in ("approved", "claimed"):
+        return None
+    expires = datetime.fromisoformat(row["expires_at"])
+    payload = json.loads(row["payload"] or "{}")
+    first, choice = payload.get("first_name", "the student"), payload.get("choice", "")
+    if row["status"] == "approved":
+        if expires <= now or now - datetime.fromisoformat(row["decided_at"]) < UNCLAIMED_AFTER:
+            return None
+        return ("waiting_alerted", "Session status is waiting",
+                f"Marking {first}'s session {choice} is waiting. The Mac is not checking in. "
+                f"It expires at {expires.astimezone(TZ).strftime('%-I:%M %p')}.")
+    if now - datetime.fromisoformat(row["claimed_at"]) < UNREPORTED_AFTER:
+        return None
+    return ("unreported_alerted", "Session status not confirmed",
+            f"The Mac took {first}'s session ({choice}) and never reported. Check Evallo.")
+
+
+def _reserve_followup_alert(conn, approval_id, now):
+    """Atomically decide to send one alert: under the write lock, read the row
+    again, and only if it still qualifies and has no such event, write the event.
+    Returns (event, title, body) to send, or None. A report that landed after the
+    first scan, or another check running at the same time, makes this None."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        due = _followup_due(row, now) if row else None
+        if due is None or conn.execute(
+                "SELECT 1 FROM approval_events WHERE approval_id = ? AND event = ?",
+                (approval_id, due[0])).fetchone():
+            conn.rollback()
+            return None
+        conn.execute("INSERT INTO approval_events (at, approval_id, event, kind, chat_name, text, "
+                     "detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (_iso(now), approval_id, due[0], row["kind"], row["chat_name"], row["text"],
+                      json.loads(row["payload"] or "{}").get("choice", "")))
+        conn.commit()
+        return due
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _followup_alerts(conn, now):
     """One push each for a tapped session status the Mac never claimed, and one
     it claimed but never reported. The approval_events row is written BEFORE the
-    push, so a crash or a rerun can lose an alert but never repeat it. Finished
-    and expired requests are not alerted (the status filter and the expiry check)."""
+    push, and only if the request still qualifies at that moment, so a crash or a
+    rerun can lose an alert but never repeat it, and a result that arrived while
+    this check was sending is never contradicted. Finished and expired requests
+    are not alerted."""
     out = []
-    rows = conn.execute("SELECT * FROM approvals WHERE kind = 'evallo_status' "
-                        "AND status IN ('approved', 'claimed')").fetchall()
-    for row in rows:
-        expires = datetime.fromisoformat(row["expires_at"])
-        payload = json.loads(row["payload"] or "{}")
-        first, choice = payload.get("first_name", "the student"), payload.get("choice", "")
-        if row["status"] == "approved":
-            if expires <= now or now - datetime.fromisoformat(row["decided_at"]) < UNCLAIMED_AFTER:
-                continue
-            event = "waiting_alerted"
-            title = "Session status is waiting"
-            body = (f"Marking {first}'s session {choice} is waiting. The Mac is not checking in. "
-                    f"It expires at {expires.astimezone(TZ).strftime('%-I:%M %p')}.")
-        else:
-            if now - datetime.fromisoformat(row["claimed_at"]) < UNREPORTED_AFTER:
-                continue
-            event = "unreported_alerted"
-            title = "Session status not confirmed"
-            body = f"The Mac took {first}'s session ({choice}) and never reported. Check Evallo."
-        if conn.execute("SELECT 1 FROM approval_events WHERE approval_id = ? AND event = ?",
-                        (row["id"], event)).fetchone():
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM approvals WHERE kind = 'evallo_status' "
+        "AND status IN ('approved', 'claimed')").fetchall()]
+    for approval_id in ids:
+        due = _reserve_followup_alert(conn, approval_id, now)
+        if due is None:
             continue
-        conn.execute("INSERT INTO approval_events (at, approval_id, event, kind, chat_name, text, "
-                     "detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (_iso(now), row["id"], event, row["kind"], row["chat_name"], row["text"], choice))
-        conn.commit()
-        _push(title, body, data={"approval_id": row["id"]}, collapse_id=f"followup-{row['id']}-{event}")
+        event, title, body = due
+        _push(title, body, data={"approval_id": approval_id},
+              collapse_id=f"followup-{approval_id}-{event}")
         out.append(body)
     return out
+
+
+def _retry_offer_pushes(now):
+    """A reschedule question whose push was never accepted (APNs took none, or the
+    Pi restarted after the Mac's report) is sent again here, on its own, until it
+    is pushed, answered or expires."""
+    import approvals
+    for offer in approvals.unpushed_offers(now):
+        try:
+            approvals.notify_new(offer, now)
+        except Exception as exc:
+            print(f"watchdog: offer push failed ({type(exc).__name__}: {exc})", flush=True)
 
 
 def _alert_push(conn, alert_id):

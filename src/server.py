@@ -1000,9 +1000,14 @@ def agent_result(approval_id: int, body: ApprovalResult, user: str = Depends(get
     except approvals.ApprovalError as exc:
         raise _approval_http(exc)
     # A confirmed Canceled makes one "Want to reschedule?" request; send it now.
-    offer = approvals.offer_for(approval_id) if body.ok else None
-    if offer:
-        approvals.notify_new(offer)
+    # If this push fails the report still stands; the watchdog sends the question
+    # again (approvals.unpushed_offers) until it is delivered or expires.
+    try:
+        offer = approvals.offer_for(approval_id) if body.ok else None
+        if offer:
+            approvals.notify_new(offer)
+    except Exception as exc:
+        print(f"approvals: offer push failed ({type(exc).__name__})", flush=True)
     return {"status": status}
 
 

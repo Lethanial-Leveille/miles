@@ -34,8 +34,8 @@ def verified(monkeypatch):
 def tapped(choice="Completed"):
     row, _ = approvals.propose(
         "evallo_status", "Alex's session", None, None,
-        {"session_id": SID, "first_name": "Alex", "start": "2026-11-28T15:15:00-05:00",
-         "end": "2026-11-28T16:00:00-05:00", "options": ["Completed", "Canceled"]},
+        {"session_id": SID, "first_name": "Alex", "start": "2026-11-28T14:45:00-05:00",
+         "end": "2026-11-28T15:30:00-05:00", "options": ["Completed", "Canceled"]},
         f"evallo_followup:{SID}", now=T0)
     approvals.choose(row["id"], choice, now=T0)
     return row["id"]
@@ -91,8 +91,8 @@ def test_finished_and_expired_requests_are_not_alerted(db, pushes, monkeypatch):
     monkeypatch.setattr(evallo_filter, "load_state", lambda: state)
     row, _ = approvals.propose(
         "evallo_status", "Jordan", None, None,
-        {"session_id": sid2, "first_name": "Jordan", "start": "2026-11-28T15:15:00-05:00",
-         "end": "2026-11-28T16:00:00-05:00", "options": ["Completed", "Canceled"]},
+        {"session_id": sid2, "first_name": "Jordan", "start": "2026-11-28T14:45:00-05:00",
+         "end": "2026-11-28T15:30:00-05:00", "options": ["Completed", "Canceled"]},
         f"evallo_followup:{sid2}", now=T0)
     approvals.choose(row["id"], "Completed", now=T0)
     # Nobody claimed it and it has expired: no alert.
@@ -104,3 +104,77 @@ def test_followup_job_alerts_like_the_sessions_push(db, pushes):
     assert W.HOURLY_JOBS["session_followups"] == "The session follow up check"
     W.job_report("session_followups", "2026-11-28", False, "login expired", now=T0)
     assert "The session follow up check failed" in pushes[0][1]
+
+
+# ── review fixes ──
+
+def second_claimed(monkeypatch):
+    """A second tapped session, so one check can have two rows."""
+    sid2 = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    state = evallo_filter.State(ids=frozenset({SID, sid2}))
+    monkeypatch.setattr(state, "outcome", lambda now: "active")
+    monkeypatch.setattr(evallo_filter, "load_state", lambda: state)
+    row, _ = approvals.propose(
+        "evallo_status", "Jordan", None, None,
+        {"session_id": sid2, "first_name": "Jordan", "start": "2026-11-28T14:45:00-05:00",
+         "end": "2026-11-28T15:30:00-05:00", "options": ["Completed", "Canceled"]},
+        f"evallo_followup:{sid2}", now=T0)
+    approvals.choose(row["id"], "Completed", now=T0)
+    return row["id"]
+
+
+def test_a_report_that_lands_during_the_check_is_not_contradicted(db, monkeypatch):
+    tapped("Completed")
+    second = second_claimed(monkeypatch)
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    sent = []
+
+    def spy(title, body, **k):
+        sent.append(body)
+        if len(sent) == 1:      # the Mac reports the later row while the first push is sending
+            approvals.report(second, True, "COMPLETED", now=T0 + timedelta(minutes=12))
+        return 1
+    monkeypatch.setattr(push, "notify", spy)
+    W.check(now=T0 + timedelta(minutes=12))
+    assert len(sent) == 1 and "Alex" in sent[0]
+    conn = sqlite3.connect(database.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM approval_events WHERE approval_id = ? "
+                        "AND event = 'unreported_alerted'", (second,)).fetchone()[0] == 0
+
+
+def test_two_overlapping_checks_alert_once(db, pushes):
+    aid = tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    now = T0 + timedelta(minutes=12)
+    a, b = W._conn(), W._conn()
+    try:
+        assert W._reserve_followup_alert(a, aid, now) is not None
+        assert W._reserve_followup_alert(b, aid, now) is None
+    finally:
+        a.close()
+        b.close()
+
+
+def test_a_reschedule_question_whose_push_failed_is_sent_again(db, monkeypatch, pushes):
+    aid = tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    approvals.report(aid, True, "CANCEL", now=T0 + timedelta(minutes=2))
+    offer = approvals.offer_for(aid, T0 + timedelta(minutes=2))
+    monkeypatch.setattr(push, "notify", lambda *a, **k: 0)          # APNs takes none
+    assert approvals.notify_new(offer, T0 + timedelta(minutes=2)) == 0
+    sent = []
+    monkeypatch.setattr(push, "notify", lambda title, body, **k: sent.append(title) or 1)
+    W.check(now=T0 + timedelta(minutes=10))                         # a fresh process after a restart
+    assert sent == ["Want to reschedule Alex's session?"]
+    W.check(now=T0 + timedelta(minutes=15))
+    assert len(sent) == 1                                           # delivered, so not again
+
+
+def test_an_answered_offer_is_not_retried(db, pushes):
+    aid = tapped("Canceled")
+    approvals.claim_approved(now=T0 + timedelta(minutes=1))
+    approvals.report(aid, True, "CANCEL", now=T0 + timedelta(minutes=2))
+    offer = approvals.offer_for(aid, T0 + timedelta(minutes=2))
+    approvals.decide(offer["id"], False, now=T0 + timedelta(minutes=3))
+    W.check(now=T0 + timedelta(minutes=10))
+    assert pushes == []

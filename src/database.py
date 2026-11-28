@@ -2785,8 +2785,9 @@ def task_day(now=None):
 
 
 def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None, minutes=None,
-             short_title=None, *, start_date=None):
-    """Save a task and return its id. recurrence is None for a one time task or
+             short_title=None, *, start_date=None, conn=None):
+    """Save a task and return its id. With conn the insert joins the caller's
+    open transaction and is neither committed nor closed here. recurrence is None for a one time task or
     'daily'; the table's CHECK refuses anything else.
 
     A one time task with no scheduled_for is in the backlog (not on today's
@@ -2810,12 +2811,15 @@ def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None,
             raise ValueError("start_date is more than a year away")
         if offset == 0:
             start_date = None
+    insert = ("INSERT INTO tasks (text, recurrence, created_at, scheduled_for, due_date, minutes, "
+              "short_title, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    values = (text, recurrence, now.isoformat(), scheduled_for, due_date, minutes, short_title,
+              start_date)
+    if conn is not None:
+        return conn.execute(insert, values).lastrowid
     conn = sqlite3.connect(DB_PATH)
     try:
-        cursor = conn.execute(
-            "INSERT INTO tasks (text, recurrence, created_at, scheduled_for, due_date, minutes, "
-            "short_title, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (text, recurrence, now.isoformat(), scheduled_for, due_date, minutes, short_title, start_date))
+        cursor = conn.execute(insert, values)
         conn.commit()
         return cursor.lastrowid
     finally:
