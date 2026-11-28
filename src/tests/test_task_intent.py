@@ -69,14 +69,16 @@ def turn(db, monkeypatch):
     monkeypatch.setattr(brain, "_consumer_for", lambda *a: consumer)
     monkeypatch.setattr(brain, "speak", audio.append)
 
-    async def run(utterance, blocks=(), *, draft="", intent=None, more=(), scope=None):
-        async def request(client, text, pending_title=None):
+    async def run(utterance, blocks=(), *, draft="", intent=None, more=(), scope=None,
+                  channel="voice", device="pi"):
+        async def request(client, text, pending_title=None, followup=None):
             intent_calls.append(text)
-            return intent if intent is not None else fake_intent(text)
+            return intent if intent is not None else fake_intent(text, followup)
         monkeypatch.setattr(task_intent, "request_intent", request)
         rounds.clear()  # a refused turn never reads its stream
         rounds.extend([Stream(list(blocks), draft), *more])
-        return await brain.ask_nova_async(utterance, tier="hokage", on_text=lambda *e: events.append(e))
+        return await brain.ask_nova_async(utterance, tier="hokage", channel=channel, device=device,
+                                          on_text=lambda *e: events.append(e))
 
     return SimpleNamespace(run=run, audio=audio, events=events, rounds=rounds, offered=offered,
                            intent_calls=intent_calls)
@@ -218,8 +220,9 @@ def test_the_gate_holds_in_every_round(turn, db, monkeypatch):
     result = asyncio.run(turn.run("Add water plants", [block("tasks_today")],
                                   intent=Intent("task_add", "water plants"),
                                   more=[Stream([block("set_timer", {"amount": 1, "unit": "minutes"})])]))
-    assert "set_timer" not in ran
-    assert "Nothing was changed" in result.text
+    # The first batch was not the add, so the validated add runs in its place and
+    # the later round never gets to start a timer.
+    assert "set_timer" not in ran and ran.count("task_add") == 1
 
 
 @pytest.mark.parametrize("wrong", [

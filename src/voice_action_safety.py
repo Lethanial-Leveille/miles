@@ -3,18 +3,105 @@
 import inspect
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from threading import Event
 
+from task_scheduling import same_title
 from tools import Permission, ToolError, permits
 
 GUARDED = {"task_add", "task_complete", "archive_task", "task_skip_today", "list_add", "list_check"}
 CONFIRM = "confirm_pending_action"
 PARALLEL_READS = {"get_weather", "tasks_today", "list_show"}
-REFUSED = "Nothing was changed. I could not validate that request."
+REFUSED = "Nothing was changed. I couldn't make sense of that request. Please say it again."
 ONE_CHANGE = "Nothing was changed. Please ask for one change at a time."
 NOT_ASKED = "Nothing was changed. That is not the change you asked for."
-NO_ACTION = "Nothing was changed. I could not carry out that request."
+NO_ACTION = "Nothing was changed. I couldn't do that. Please try again."
+NOTHING_CHANGED = "Nothing was changed."
+# Replies that open by saying a change was made. On a turn where no mutating
+# tool ran such an opening is false, whatever the model believes. "Done" counts
+# only as a whole sentence or clause, and "Set" only before an article or a
+# pronoun ("Set a timer", not "Set reminders are listed below").
+_CLAIM_WORDS = frozenset({"stopped", "added", "archived", "skipped", "saved", "removed", "marked"})
+_SET_THEN = frozenset({"a", "an", "the", "your", "my", "it", "that", "this", "up"})
+_OPENING_QUOTES = " \t\r\n\"'\u201c\u201d\u2018\u2019*_`~"
+_FOLLOWING_WORD = re.compile(r"\s+\w")
+_CUE = re.compile(r"\[[^\]]*\]\s*")
+
+
+def _strip_opening(text):
+    """Drop opening quotes, markdown emphasis and emoji."""
+    i = 0
+    while i < len(text) and (text[i] in _OPENING_QUOTES or unicodedata.category(text[i]) in ("So", "Sk")):
+        i += 1
+    return text[i:]
+
+
+def claim_state(text, final=False):
+    """"claim", "clear" or "wait" for the start of a reply. "wait" means the
+    first word (or, for "Set", the second) is not complete yet. A word of ten
+    characters or more cannot be a claim word, so the wait is short."""
+    body = _strip_opening(text)
+    cue = _CUE.match(body)
+    if cue:
+        body = _strip_opening(body[cue.end():])
+    elif body.startswith("["):
+        return "clear" if final else "wait"
+    first = re.match(r"[A-Za-z]+", body)
+    if not first:
+        return "wait" if not body and not final else "clear"
+    word, rest = first[0].lower(), body[first.end():]
+    if not rest and not final:
+        return "clear" if len(body) >= 10 else "wait"
+    if word in _CLAIM_WORDS:
+        return "claim"
+    if word == "done":
+        return "clear" if _FOLLOWING_WORD.match(rest) else "claim"
+    if word == "set":
+        following = re.match(r"\s+([A-Za-z]+)", rest)
+        if not following:
+            return "wait" if not rest.strip() and not final else "clear"
+        if following.end() == len(rest) and not final:
+            return "wait"
+        return "claim" if following[1].lower() in _SET_THEN else "clear"
+    return "clear"
+
+
+def opens_with_claim(text):
+    return claim_state(text or "", final=True) == "claim"
+
+
+class ClaimGate:
+    """Holds the start of a reply only until its first word shows whether it is
+    an action claim. An ordinary reply is released the moment that word is
+    complete, so nothing waits for a sentence. A claim is dropped whole, because
+    the turn replaces it. Inactive, it passes everything through."""
+
+    def __init__(self, active=True):
+        self.state = "wait" if active else "clear"
+        self.held = ""
+
+    def push(self, text):
+        if self.state == "clear":
+            return text
+        if self.state == "claim":
+            return ""
+        self.held += text
+        self.state = claim_state(self.held)
+        if self.state == "clear":
+            released, self.held = self.held, ""
+            return released
+        return ""
+
+    def finish(self):
+        """What is still held when the reply ends."""
+        if self.state != "wait":
+            return ""
+        self.state = claim_state(self.held, final=True)
+        released, self.held = (self.held if self.state == "clear" else ""), ""
+        return released
+
+
 _NO_TIME = re.compile(
     r"\b(?:start\w*|begin\w*|deadline|due|by|until|through|before|after|"
     r"tomorrow|todays?|tonight|yesterday|"
@@ -77,7 +164,7 @@ def _intent_matches(name, args, utterance):
             title = title[1:-1].strip()
         return (args.get("start_date") is None
                 and bool(count or match[1]) == (args.get("recurrence") == "daily")
-                and title == _normalized(args["task"])
+                and same_title(title, str(args["task"]))
                 and (quoted or not _NO_TIME.search(title) or _MEDIA_TITLE.fullmatch(title)))
     target = _normalized(args["task"] if "task" in args else args["item"])
     if not target:
@@ -157,6 +244,10 @@ class TurnSafety:
     # for code that builds a TurnSafety without the step, as older tests do.
     gate: object = None
     flagged: bool = False
+    # Whether his message could have been a change request, for the next turn's follow up check.
+    possible_change: bool = False
+    # (device, actor) of this turn, the key of the last exchange brain remembers.
+    exchange_key: object = None
     used: bool = False
     finished: dict = field(default_factory=dict)
     workers: list = field(default_factory=list)
@@ -202,7 +293,7 @@ class TurnSafety:
             if repeated_id:
                 refusals[index] = REFUSED
             elif not permits(spec, tier):
-                refusals[index] = "Nothing was changed by that action. It requires more clearance."
+                refusals[index] = "Nothing was changed. You don't have permission for that."
             elif not _valid_args(spec, block.input):
                 refusals[index] = REFUSED
             elif (self.gate is not None and spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
@@ -246,7 +337,7 @@ class TurnSafety:
                   and not _intent_matches(block.name, block.input, self.utterance)):
                 common = REFUSED
             elif block.name == CONFIRM and not can_confirm(block.input["approved"]):
-                common = "Nothing was changed. There is no matching confirmation to apply."
+                common = "Nothing was changed. There is nothing waiting for you to confirm."
         if mutations:
             self.used = True
         if self.cancelled.is_set():

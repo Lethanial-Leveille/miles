@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from datetime import datetime
+from types import SimpleNamespace
 from typing import NamedTuple
 
 from dev_providers import Claude
@@ -30,7 +31,8 @@ import phrasebank
 import resume
 import spoken_archive
 import task_intent
-from voice_action_safety import CONFIRM, NO_ACTION, PARALLEL_READS, TurnSafety
+from voice_action_safety import (CONFIRM, NO_ACTION, NOTHING_CHANGED, PARALLEL_READS, ClaimGate, TurnSafety,
+                                 opens_with_claim)
 
 # Imported for its side effect: registering the tools. Without it the registry
 # is empty, the capability block is blank, and Nova silently has no
@@ -617,6 +619,15 @@ def _block_gap(event, so_far):
     return " "
 
 
+async def _release(piece, on_text, router, speak):
+    """Send a piece of the reply the claim gate let through to the screen and,
+    when the turn speaks as it writes, to the sentence router."""
+    if piece:
+        _emit(on_text, "delta", piece)
+        if speak:
+            await router.feed(piece)
+
+
 def _emit(on_text, kind, text):
     """Hand one piece of the reply to a caller streaming it, if there is one.
 
@@ -1054,6 +1065,36 @@ def first_call_kwargs(request: TurnRequest, *, speculative=False) -> dict:
     return kwargs
 
 
+def _forced_tool_choice(gate, tools):
+    """Make the model call the one tool a validated request allows, on the first
+    round only. Left to choose, it sometimes answered in words alone ("Added the
+    daily task") or said it had no such tool, and nothing was written."""
+    if gate is None or gate.tool is None or not any(t["name"] == gate.tool for t in tools):
+        return None
+    return {"type": "tool", "name": gate.tool}
+
+
+def _validated_call(tool_uses, gate):
+    """The calls to run for a validated request. The model's own call stands when
+    it matches the gate. When it is missing or wrong and the validated request
+    fully determines the call, the validated call runs in its place, with the
+    arguments from the plan and never from the model."""
+    if gate is None or gate.tool is None:
+        return tool_uses
+    accepted = [b for b in tool_uses if b.name == gate.tool and gate.permits(b.name, b.input)]
+    if accepted:
+        clean = gate.clean_call
+        if clean is None:
+            return tool_uses
+        # Run the call as validated, so the model's wording of the title cannot
+        # reach the database, only the plan's.
+        return [SimpleNamespace(type="tool_use", id=b.id, name=b.name, input=dict(clean))
+                if b in accepted and b.input != clean else b for b in tool_uses]
+    if gate.call is None:
+        return tool_uses
+    return [SimpleNamespace(type="tool_use", id="validated_call", name=gate.tool, input=dict(gate.call))]
+
+
 def _run_tools(tool_uses, model, tier, *, safety=None):
     """Execute every tool the model called, in order, logging each one.
 
@@ -1240,8 +1281,63 @@ async def _deliver_tool_reply(text, channel, device, on_text, safety, heard, lea
             pending_action.mark_presented(pending_action.staged_question())
 
 
+# ── An answer to the assistant's own question ──
+
+# The last exchange per (device, actor): what he asked, what she replied, when,
+# and whether his message could have been a change request. Memory only, because
+# the window is five minutes and conversation_history carries no actor. A bare
+# answer ("Stretching") has nothing for the wide check to flag, so without this
+# the model answered it with no tool and no intent step.
+FOLLOWUP_WINDOW_S = 300
+_last_exchange = {}
+_exchange_clock = time.monotonic
+
+
+def _remember_exchange(key, user_text, reply, possible, tier):
+    if key is None:
+        return
+    if reply and reply.strip():
+        _last_exchange[key] = (user_text, reply.strip(), _exchange_clock(), possible, tier)
+    else:
+        _last_exchange.pop(key, None)
+
+
+def _followup_for(key, answer, tier):
+    """A FollowUp when the last assistant reply for this device and actor was a
+    question, recent, and asked about a possible change request. Ordinary chat
+    stays as fast as before because only such a question qualifies."""
+    entry = _last_exchange.get(key) if key is not None else None
+    if entry is None:
+        return None
+    earlier, reply, when, possible, was_tier = entry
+    if (not possible or was_tier != tier or not reply.endswith("?")
+            or not 0 <= _exchange_clock() - when <= FOLLOWUP_WINDOW_S):
+        return None
+    return task_intent.FollowUp(earlier, reply, answer)
+
+
+def _log_app_turn(channel, intent, verdict, intent_ms, followup=False):
+    """One journal line for an app chat turn: how it was said, what the intent
+    step read, what the code decided and what it cost. The target and timing are
+    the few words the intent step copied, never the whole message, and a
+    refusal is the fixed text code wrote. verdict is "skipped" when the wide
+    check did not flag the turn, and then intent_ms is 0."""
+    fields = {
+        "channel": channel,
+        "action": intent.action if intent else "",
+        "target": intent.target if intent else "",
+        "timing": intent.timing if intent else "",
+        "verdict": verdict.kind if verdict else "skipped",
+        "text": (verdict.text if verdict else "")[:200],
+        "intent_ms": round(intent_ms),
+        "followup": "yes" if followup else "no",
+    }
+    print("App turn: " + " ".join(f"{key}={json.dumps(value)}" for key, value in fields.items()),
+          flush=True)
+
+
 async def _answer_in_code(text, user_text, device, channel, tier, on_text, held, safety,
-                          asked_choice=False):
+                          asked_choice=False, possible=True):
     """End a turn with words written by code, no model call. Used when the intent
     step refused a request or asked a question: nothing ran, so nothing but the
     plain refusal or question may be said."""
@@ -1254,7 +1350,9 @@ async def _answer_in_code(text, user_text, device, channel, tier, on_text, held,
         # Only a question that was delivered in full can be answered next turn.
         pending_action.present_choice()
     if final_text:
-        save_message("assistant", heard.text() if heard.cut else final_text, device=device)
+        save_message("assistant", heard.text() if heard.cut else final_text, device=device,
+                     channel=channel)
+        _remember_exchange(safety.exchange_key, user_text, final_text, possible, tier)
     if tier == "hokage" and not safety.cancelled.is_set():
         memory_pass.notice_later(user_text, datetime.now(), [])
     return TurnResult(text=final_text)
@@ -1272,6 +1370,7 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
                          *, actor=None, cancelled=None, delivery=None, app_conversation=None,
                          proposal_receipt=None, allow_writes=True):
     safety = TurnSafety(user_text, cancelled or threading.Event(), allow_writes=allow_writes)
+    safety.exchange_key = (device, actor)
     scope = (device, channel, actor, app_conversation if device == "app" else conversation_start)
     try:
         with pending_action.committed_turn(scope, tier, user_text, safety.cancelled, delivery,
@@ -1322,29 +1421,56 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     """
     model = _select_model()
     timing.note_model(model)
-    user_message_id = save_message("user", user_text, device=device)
+    user_message_id = save_message("user", user_text, device=device, channel=channel)
 
     # Decide what this turn may change before the model sees any tool. A turn
     # that fails the cheap check gets no mutating tool at all.
     choice = pending_action.take_choice()
     safety.gate = task_intent.closed_gate(confirm=safety.expected_confirmation)
     held = None
-    needs_intent = choice is not None or (not safety.expected_confirmation
-                                          and task_intent.could_change(user_text))
+    wide = task_intent.could_change(user_text)
+    # An answer to her own question about a change gets the intent step even
+    # though the words alone would not (see _followup_for). A pending skip or
+    # stop choice, a pending confirmation and a message the wide check already
+    # flags keep their own paths.
+    answer_ctx = None
+    if choice is None and not safety.expected_confirmation and not wide:
+        answer_ctx = _followup_for(safety.exchange_key, user_text, tier)
+    needs_intent = choice is not None or (not safety.expected_confirmation and wide) or answer_ctx is not None
+    plain_on_text = on_text
     # A yes or no to a pending proposal can run an external change, so its
     # model text is held just like a new request's: "Done" is never shown
     # before the confirmation tool has run, or after it was refused.
     if (needs_intent or safety.expected_confirmation) and on_text is not None:
         held = on_text = _HeldText(on_text)
+    intent = verdict = None
+    intent_ms = 0.0
     if needs_intent:
         safety.flagged = True
-        intent = await task_intent.request_intent(_claude(), user_text, choice[1] if choice else None)
-        verdict = task_intent.validate(intent, user_text, choice=choice, tier=tier)
+        intent_started = time.monotonic()
+        if answer_ctx is not None:
+            intent = await task_intent.request_intent(_claude(), user_text, None, followup=answer_ctx)
+        else:
+            intent = await task_intent.request_intent(_claude(), user_text, choice[1] if choice else None)
+        intent_ms = (time.monotonic() - intent_started) * 1000.0
+        verdict = task_intent.validate(intent, user_text, choice=choice, tier=tier, followup=answer_ctx)
+        timing.note_verdict(verdict.kind)
+        if answer_ctx is not None and verdict.kind == "none":
+            # Not about the change after all: an ordinary turn, as fast as one
+            # the wide check never flagged, with no mutating tool offered.
+            held, on_text, safety.flagged = None, plain_on_text, False
+            needs_intent = False
+    if device == "app":
+        _log_app_turn(channel, intent, verdict, intent_ms, followup=answer_ctx is not None)
+    possible = wide or (verdict is not None and verdict.kind != "none")
+    safety.possible_change = possible
+    if needs_intent:
         if verdict.kind in ("refuse", "ask"):
             if verdict.choice:
                 pending_action.ask_choice(*verdict.choice)
             return await _answer_in_code(verdict.text, user_text, device, channel, tier,
-                                         on_text, held, safety, asked_choice=bool(verdict.choice))
+                                         on_text, held, safety, asked_choice=bool(verdict.choice),
+                                         possible=possible)
         if verdict.kind == "act":
             safety.gate = verdict.gate
         else:
@@ -1407,7 +1533,17 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
         first_kwargs["tools"] = safety.tool_schemas(first_kwargs["tools"], registry)
         if not first_kwargs["tools"]:
             del first_kwargs["tools"]
+        else:
+            forced = _forced_tool_choice(safety.gate, first_kwargs["tools"])
+            if forced:
+                first_kwargs["tool_choice"] = forced
     stream_source = replay if replay is not None else _claude().messages.stream(**first_kwargs)
+    # A reply that opens by claiming a change is held back only until its first
+    # word is complete; see voice_action_safety.ClaimGate.
+    # A question or a read is answered with what happened earlier ("Added eggs at
+    # seven"), so the claim check skips it. A bare statement is still checked.
+    claims_checked = not task_intent._asks_a_question(user_text)
+    gate = ClaimGate(active=claims_checked)
     async with stream_source as stream:
         # Iterating raw events rather than stream.text_stream. text_stream
         # yields only text, which is safe, but it also hides block boundaries,
@@ -1433,9 +1569,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             gap = _block_gap(event, accumulated)
             if gap:
                 accumulated += gap
-                _emit(on_text, "delta", gap)
-                if not hold_speech:
-                    await router.feed(gap)
+                await _release(gate.push(gap), on_text, router, not hold_speech)
             if event.type != "content_block_delta":
                 continue
             if event.delta.type != "text_delta":
@@ -1447,9 +1581,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                 timing.mark('claude_ttft_ms',
                             (first_token - claude_start) * 1000.0)
             accumulated += text
-            _emit(on_text, "delta", text)
-            if not hold_speech:
-                await router.feed(text)
+            await _release(gate.push(text), on_text, router, not hold_speech)
 
             # The wait between the first token and the first speakable
             # sentence. Nothing reaches TTS until a sentence boundary lands,
@@ -1460,6 +1592,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                 timing.mark('first_sentence_ms',
                             (time.monotonic() - first_token) * 1000.0)
 
+        await _release(gate.finish(), on_text, router, not hold_speech)
         final_message = await stream.get_final_message()
 
     # A turn that called a tool without saying anything first produces no text
@@ -1492,7 +1625,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     accumulated, _, _ = extract_memories(accumulated)
     accumulated = strip_leading_bracket_cue(accumulated, leaks_seen)
 
-    tool_uses = [b for b in final_message.content if b.type == "tool_use"]
+    tool_uses = _validated_call([b for b in final_message.content if b.type == "tool_use"], safety.gate)
     if tool_uses and not hold:
         await router.finalize()
         await tts_task
@@ -1628,6 +1761,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
 
                 round_text = ""
                 hold_round = bool(kwargs.get("tools"))
+                gate2 = ClaimGate(active=claims_checked and not safety.used)
                 async with _claude().messages.stream(
                     model=model,
                     max_tokens=1000,
@@ -1642,9 +1776,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                         gap = _block_gap(event, round_text)
                         if gap:
                             round_text += gap
-                            _emit(on_text, "delta", gap)
-                            if not hold_round:
-                                await router2.feed(gap)
+                            await _release(gate2.push(gap), on_text, router2, not hold_round)
                         if event.type != "content_block_delta":
                             continue
                         if event.delta.type != "text_delta":
@@ -1654,10 +1786,9 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                             timing.note_second_ttft(
                                 (second_first - second_start) * 1000.0)
                         round_text += event.delta.text
-                        _emit(on_text, "delta", event.delta.text)
-                        if not hold_round:
-                            await router2.feed(event.delta.text)
+                        await _release(gate2.push(event.delta.text), on_text, router2, not hold_round)
 
+                    await _release(gate2.finish(), on_text, router2, not hold_round)
                     followup_message = await stream2.get_final_message()
 
                 more_tools = [b for b in followup_message.content if b.type == "tool_use"]
@@ -1667,7 +1798,14 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
                     await tts_task2
                     raise RuntimeError("Unexpected tool after tool dispatch closed")
                 if not more_tools and not safety.cancelled.is_set():
-                    if hold_round:
+                    if claims_checked and not safety.used and opens_with_claim(round_text):
+                        # Only reads ran, so "Stopped it" is false. The gate kept
+                        # the claim off the speaker; the screen is told to drop it.
+                        round_text = NOTHING_CHANGED
+                        _emit(on_text, "reset", "")
+                        _emit(on_text, "delta", round_text)
+                        await router2.feed(round_text)
+                    elif hold_round:
                         await router2.feed(round_text)
                     final_text = f"{final_text} {round_text}".strip()
                 if not more_tools or safety.cancelled.is_set():
@@ -1765,11 +1903,19 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     else:
         dismissed = False
         ignored   = False
+        claim_replaced = False
         if safety.expects_action and not safety.cancelled.is_set():
             _emit(on_text, "reset", "")
             accumulated = NO_ACTION
             _emit(on_text, "delta", accumulated)
-        if hold_speech and not safety.cancelled.is_set():
+        elif claims_checked and not safety.cancelled.is_set() and opens_with_claim(accumulated):
+            # No tool ran at all, so a reply that opens with "Stopped" or "Added"
+            # is false. The gate kept it off the speaker; the screen drops it.
+            _emit(on_text, "reset", "")
+            accumulated = NOTHING_CHANGED
+            _emit(on_text, "delta", accumulated)
+            claim_replaced = True
+        if (hold_speech or claim_replaced) and not safety.cancelled.is_set():
             await router.feed(accumulated)
         await router.finalize()
         if hold_speech and router.sentences_emitted and first_token is not None:
@@ -1800,10 +1946,12 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     if ignored and not final_text:
         delete_message(user_message_id)
     reply_id = None
+    _remember_exchange(safety.exchange_key, user_text, "" if ignored else final_text,
+                       safety.possible_change, tier)
     if final_text:
         # What he heard, not what was written, once he cut her off.
         reply_id = save_message("assistant", heard.text() if heard.cut else final_text,
-                                device=device)
+                                device=device, channel=channel)
     _note_what_was_left(heard, written, leaks_seen,
                         _plays_in_the_room(channel, device), ignored,
                         message_id=reply_id)

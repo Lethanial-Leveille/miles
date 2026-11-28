@@ -104,6 +104,19 @@ _SYSTEM = (
 
 
 @dataclass(frozen=True)
+class FollowUp:
+    """An answer to a question the assistant asked about a change request: what
+    was asked first, the question, and the answer. Only built when the wide check
+    would not flag the answer on its own ("Stretching", "the second one")."""
+    earlier: str
+    question: str
+    answer: str
+
+    def joined(self):
+        return f"{self.earlier} {self.question} {self.answer}"
+
+
+@dataclass(frozen=True)
 class Intent:
     action: str
     target: str = ""
@@ -133,21 +146,63 @@ def parse_intent(message):
                   data["more_than_one_change"])
 
 
-async def request_intent(client, utterance, pending_title=None):
+_FOLLOWUP_SYSTEM = (
+    " The message is the user's answer to a question his assistant asked about an earlier request. "
+    "You are given the earlier request, the question and the answer. Resolve the answer into one complete "
+    "intent: the action from the earlier request, the target from the answer or from the question (so "
+    "'the second one' names the second option the question listed), and the timing. Use no_change when "
+    "the answer is not about that change, such as 'never mind' or an unrelated topic. If the answer picks "
+    "both options, set more_than_one_change.")
+
+
+_TASKS_HINT = (" A task name can also be an everyday word, like reading, stretching or running. When the "
+               "message is a command (stop, cancel, skip, remove, finish, mark) and what follows matches "
+               "one of his tasks, it is a change to that task: record the action and copy the words he used "
+               "that name the task into target. The same words as a plain topic of conversation are no_change.")
+
+
+def _tasks_context(limit=40):
+    """His active task titles for the intent call, so "stop reading for good" reads
+    as a change to the task Reading and not as the activity of reading. Any
+    failure leaves the call as it was: the context only helps, it never decides."""
+    try:
+        rows = list(database.active_tasks_matching(""))
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    cut = len(rows) > limit
+    if cut:
+        # Daily tasks first, then the most recently added.
+        rows.sort(key=lambda row: (not row[2], -row[0]))
+        rows = rows[:limit]
+    names = "; ".join(f"{text} ({'daily' if recurrence else 'one time'})" for _id, text, recurrence in rows)
+    note = (" This list is incomplete: he has more tasks, so a name that is not listed may still be "
+            "one of his tasks.") if cut else ""
+    return f" His active tasks: {names}.{note}{_TASKS_HINT}"
+
+
+async def request_intent(client, utterance, pending_title=None, followup=None):
     """One forced schema call with no mutating tool offered. Its time is recorded
     in the turn's timing record as intent_ms, so the cost on task turns shows up.
 
     Returns None when the call fails or answers outside the schema. The caller
     treats that as a refusal, because nothing may run on a guess."""
-    system = _SYSTEM
+    system = _SYSTEM + _tasks_context()
     if pending_title:
         system += (f" The assistant just asked whether to skip {pending_title} for today or stop "
                    f"it for good. A reply like that is about {pending_title}: put it in target.")
+    content = utterance
+    if followup is not None:
+        # Small plain text in the one call, never an extra model round.
+        system += _FOLLOWUP_SYSTEM
+        content = (f"Earlier request: {followup.earlier}\nAssistant question: {followup.question}\n"
+                   f"Answer: {followup.answer}")
     started = time.monotonic()
     try:
         message = client.messages.create(
             model=MODEL_A, max_tokens=300, system=system,
-            messages=[{"role": "user", "content": utterance}],
+            messages=[{"role": "user", "content": content}],
             tools=[INTENT_TOOL], tool_choice={"type": "tool", "name": "record_intent"})
         if inspect.isawaitable(message):
             message = await message
@@ -188,6 +243,17 @@ class IntentGate:
     confirm: bool = False         # a pending approval may be answered this turn
     target_id: int | None = None
     plan: dict = field(default_factory=dict)
+    # The tool call the validated request fully determines, when it does and when
+    # running it is harmless to repeat as the plan says (an add). If the model's
+    # own call is missing or does not match the gate, this exact call is run
+    # instead, so a validated add never depends on the model's choice. Complete,
+    # stop and skip have none: the forced tool round is enough, and a wrong call
+    # for a destructive change is refused, not replaced.
+    call: dict | None = None
+    # The call exactly as validated. A model call the gate accepts is rewritten to
+    # this before it runs, so the stored title is the plan's title and never the
+    # model's wording with the timing repeated inside it ("take my vitamins every day").
+    clean_call: dict | None = None
     # A flagged turn the model called no_change keeps the mutating tools outside
     # the covered set (calendar, remember and the rest), each under its own
     # confirm first flow and guards. The covered tools stay hidden.
@@ -310,25 +376,24 @@ def _uncaptured_timing(intent, utterance):
 
 
 def _task_add(intent, utterance, today):
-    from voice_action_safety import _ADD_REQUEST, _OTHER_ADD, _normalized
+    from voice_action_safety import _ADD_REQUEST, _OTHER_ADD
     text = " ".join(utterance.split()).strip(" .!?,")
     text = re.sub(r"^please ", "", text, flags=re.I)
     text = re.sub(r" please$", "", text, flags=re.I)
     text = re.sub(r"^(?:can|could|would|will) you (?:please )?", "", text, flags=re.I)
     match = re.fullmatch(_ADD_REQUEST.pattern, text, re.I)
     if not match or _OTHER_ADD.match(text.casefold()):
-        return _refuse("Say it like 'add call the bank to my tasks'.")
+        return _refuse("I didn't catch that as a task to add. Say it like 'add call the bank'.")
     title = intent.target
     if not title:
-        return _refuse("What should the task be?")
+        return _refuse("What should the task be called?")
     if intent.timing and _words(intent.timing) not in _words(utterance):
-        return _refuse("I could not match the timing to what you said. Please say the task again.")
+        return _refuse("I didn't hear that timing. Please say it again.")
     stray = _uncaptured_timing(intent, utterance)
     if stray:
         return Verdict("refuse",
-                       f"Nothing was changed. I heard timing I can't schedule by voice: '{stray}'. "
-                       f"What timing do you want? Say it again with 'every day', or say 'add' and just "
-                       f"the task to have it for today with no timing.")
+                       f"Nothing was changed. I can't set '{stray}' by voice. When do you want that? "
+                       f"I can add it for today, or as a daily task starting today or on a day you name.")
     intro = "a daily task to " if match[1] else ""
     # "to my tasks" says where, not what, so it is not part of the title or timing.
     rest = re.sub(r" (?:to|on) (?:my|the) (?:tasks|to do list)$", "", match[2], flags=re.I)
@@ -340,25 +405,57 @@ def _task_add(intent, utterance, today):
     plan = task_scheduling.resolve_task_schedule(f"add {intro}{rest}", title=title, today=today,
                                                  starts=starts)
     if plan.outcome != "supported":
-        said = intent.timing or "that timing"
+        if not plan.about_timing:
+            return Verdict("refuse", f"Nothing was changed. {plan.reason}")
         return Verdict("refuse",
-                       f"Nothing was changed. I can't schedule '{said}' by voice. {plan.reason} "
-                       f"Do you want it added for today with no timing? If so, say 'add {title}' on its own.")
+                       f"Nothing was changed. {plan.reason} When do you want that? I can add it for today, "
+                       f"or as a daily task starting today or on a day you name.")
     # The long standing title check: the title is exactly the words after the
     # command, with no timing word left in it, quotes and media titles aside.
     from voice_action_safety import _intent_matches
     if not _intent_matches("task_add", {"task": title, "recurrence": plan.recurrence},
                            _without_start(utterance)):
         return Verdict("refuse",
-                       f"Nothing was changed. I can't tell whether '{title}' includes a time or a date. "
-                       f"Do you want it added for today with no timing? If so, say 'add' and just the task.")
-    wanted = _normalized(title)
+                       f"Nothing was changed. I'm not sure '{title}' is the whole task. Say just the task, "
+                       f"like 'add {title}'. Add 'every day' if it repeats.")
+
+    # No duplicates: the same task, with the same recurrence, already on the list
+    # means there is nothing to add. Without this check the forced add would
+    # make a second row, and "cancel reading" would then ask which Reading.
+    # All active tasks, compared by meaning: a substring search would miss
+    # "Water the cactus" for "water to the cactus".
+    for _id, existing, recurrence in database.active_tasks_matching(""):
+        if recurrence == plan.recurrence and task_scheduling.same_title(title, existing):
+            kind = "a daily task" if recurrence else "a task"
+            return Verdict("refuse", f"Nothing was changed. {existing} is already {kind} on your list.")
+
+    def title_ok(written):
+        # By meaning, so "Water the cactus" is the call for "add water to the cactus".
+        if task_scheduling.same_title(title, written):
+            return True
+        # The model may repeat the validated timing inside the title, as in
+        # "take my vitamins every day". That is the same task, and the stored
+        # title is cleaned to the plan's (clean_call below).
+        said = intent.timing.strip()
+        written = " ".join(written.split())
+        if said and written.casefold().endswith(" " + said.casefold()):
+            return task_scheduling.same_title(title, written[:-len(said)].strip())
+        return False
 
     def args_ok(args):
-        return (_normalized(str(args.get("task", ""))) == wanted
+        return (title_ok(str(args.get("task", "")))
                 and args.get("recurrence") == plan.recurrence
                 and args.get("start_date") == plan.start_date)
-    return Verdict("act", gate=IntentGate("task_add", "task_add", args_ok,
+    call = {"task": title}
+    if plan.recurrence:
+        call["recurrence"] = plan.recurrence
+    if plan.start_date:
+        call["start_date"] = plan.start_date
+    # The code may add the task itself, when the model's call is missing or wrong,
+    # only for an explicit command ("add", "create"). "I need to..." and the like
+    # stay with the model's own valid call, and a failed call is a refusal.
+    explicit = re.match(r"(?:add|create)\b", text, re.I) is not None
+    return Verdict("act", gate=IntentGate("task_add", "task_add", args_ok, call=call if explicit else None, clean_call=call,
                                           plan=dict(recurrence=plan.recurrence, start_date=plan.start_date,
                                                     day=today.isoformat())))
 
@@ -642,7 +739,7 @@ _REMOVE_BEFORE = re.compile(
     rf"{_OPENER}(?:cancel|stop(?: tracking| doing)?|archive|delete|remove|skip|drop|scrap|quit|"
     r"forget(?: about)?|get rid of|i (?:no longer|don't|dont|do not) (?:need|want)(?: to)?(?: do)?)"
     rf"{_ARTICLE}")
-_REMOVE_AFTER_WORDS = {"today", "tonight", "this", "morning", "afternoon", "evening", "for", "good",
+_REMOVE_AFTER_WORDS = {"actually", "anyway", "then", "instead", "today", "tonight", "this", "morning", "afternoon", "evening", "for", "good",
                        "forever", "permanently", "anymore", "any", "more", "no", "longer", "from", "now",
                        "on", "not", "but", "please", "task", "routine", "habit", "just", "only", "it"}
 
@@ -703,15 +800,62 @@ def _without_start(text):
     return " ".join(f"{text[:marker.start()]} {text[end:]}".split())
 
 
-def validate(intent, utterance, today=None, choice=None, tier="hokage"):
+_PRONOUN = re.compile(r"\b(?:that one|this one|those|these|that|this|them|it|one)\b", re.I)
+
+
+def _followup_command(followup, intent):
+    """The one sentence the answer amounts to, so the ordinary verb, scope and
+    day checks read a command and not a question and an answer. For a task
+    named by the answer, the earlier request's "that" becomes the target
+    ("cancel that actually" and "stretching" give "cancel stretching actually").
+    Scope words he added ("for good", "today") are kept. Anything else is the
+    earlier request followed by the answer ("remind me to call Sam" and
+    "at five")."""
+    earlier = " ".join(followup.earlier.split()).rstrip(" .!?")
+    answer = " ".join(followup.answer.split()).strip(" .!?")
+    if intent.action not in ("task_archive", "task_skip_today", "task_complete"):
+        return f"{earlier} {answer}"
+    if _PRONOUN.search(earlier):
+        # A function, not the target text itself: sub() would read a backslash in a
+        # model written target as a template escape and crash the turn.
+        command = _PRONOUN.sub(lambda _found: intent.target, earlier, count=1)
+    else:
+        command = f"{earlier} {intent.target}"
+    scope = [found[0] for found in (_STOP_FOR_GOOD.search(answer), _TODAY.search(answer)) if found]
+    return " ".join([command, *scope])
+
+
+def validate(intent, utterance, today=None, choice=None, tier="hokage", followup=None):
     """Turn a recorded Intent into a Verdict. Every failure is a refusal or a
-    question with no write; only a verdict of "act" carries a gate."""
+    question with no write; only a verdict of "act" carries a gate.
+
+    With a followup, `utterance` is his answer and the checks run on an
+    effective text: the target may come from the assistant's own question, but
+    the verb, scope and day come from a command built from the earlier request,
+    so every rule is the one an ordinary request meets."""
+    if followup is not None:
+        if _asks_a_question(followup.answer):
+            return Verdict("none", question=True)
+        if intent is None:
+            # No reading of his answer. The earlier request was a possible change,
+            # so never answer as if it were chat, where a model could claim the
+            # change was made. Refuse safely and let him say it again.
+            return _refuse("I couldn't tell what you meant. Please say it again.")
+        if intent.action == "no_change":
+            return Verdict("none")
+        if intent.more or re.search(r"\bboth\b", followup.answer, re.I):
+            return _refuse("Please ask for one change at a time.")
+        # A model that dodged the target or invented one still has to pass the
+        # containment and one task checks below on the joined words.
+        heard_text, utterance = followup.joined(), _followup_command(followup, intent)
+    else:
+        heard_text = None
     # A question or a read is never a request to change something, whatever the
     # model recorded, so it is never answered with "Nothing was changed".
     if _asks_a_question(utterance):
         return Verdict("none", question=True)
     if intent is None:
-        return _refuse("I could not tell what you wanted to change. Please say it again.")
+        return _refuse("I didn't catch what you wanted to change. Please say it again.")
     # Before the one change check: "show my list and check whether milk is on
     # it" holds two verbs but asks for no change, and the model said so.
     if intent.action == "no_change":
@@ -719,22 +863,24 @@ def validate(intent, utterance, today=None, choice=None, tier="hokage"):
     if intent.more or _COMPOUND.search(utterance):
         return _refuse("Please ask for one change at a time.")
     if intent.action not in ACTION_TOOL:
-        return _refuse("I could not tell what you wanted to change. Please say it again.")
+        return _refuse("I didn't catch what you wanted to change. Please say it again.")
     # The permission floor comes before any lookup, so a speaker below the
     # tool's tier learns nothing about which tasks exist or what they are called.
     floor = ACTION_TOOL[intent.action]
     if floor in registry and not permits(registry.get(floor), tier):
-        return _refuse("That needs more clearance than you have.")
+        return _refuse("You don't have permission for that.")
     today = today or date.fromisoformat(database.task_day(datetime.now()))
-    heard = _words(utterance)
+    heard = _words(heard_text or utterance)
     # An answer to a pending skip or stop question names no task, so the model
     # fills the task in from the question. That is the one case where the target
     # need not appear in the words, and it must be exactly the pending task.
     answering = (choice is not None and intent.action in ("task_archive", "task_skip_today")
                  and _words(intent.target) == _words(choice[1]))
-    if (intent.action not in ("timer", "reminder") and intent.target and not answering
+    # An added task's title is checked by meaning against the words after the
+    # command in _task_add, because the model may tidy it ("Water the cactus").
+    if (intent.action not in ("timer", "reminder", "task_add") and intent.target and not answering
             and _words(intent.target) not in heard):
-        return _refuse("I could not match that to what you said. Please say it again.")
+        return _refuse("I'm not sure which one you mean. Please say it again.")
 
     if intent.action == "timer":
         seconds = spoken_seconds(intent.timing)
@@ -745,7 +891,7 @@ def validate(intent, utterance, today=None, choice=None, tier="hokage"):
         if not intent.target or _words(intent.target) not in heard:
             return _refuse("What should I remind you about?")
         if intent.timing and _words(intent.timing) not in heard:
-            return _refuse("I could not match the time to what you said. Please say it again.")
+            return _refuse("I didn't hear that time. Please say it again.")
         return Verdict("act", gate=IntentGate("set_reminder", "reminder", _reminder_args(intent, utterance)))
     if intent.action in ("list_add", "list_check"):
         if not intent.target:

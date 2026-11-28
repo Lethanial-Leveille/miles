@@ -308,7 +308,7 @@ def test_a_lower_tier_learns_nothing_about_tasks_or_their_titles(db):
         for action in ("task_archive", "task_complete", "task_skip_today"):
             verdict = task_intent.validate(Intent(action, "reading"), "stop reading done", WEDNESDAY, tier=tier)
             assert verdict.kind == "refuse" and "chapter" not in verdict.text
-            assert "clearance" in verdict.text and verdict.choice is None
+            assert "permission" in verdict.text and verdict.choice is None
     missing = task_intent.validate(Intent("task_archive", "zebra"), "stop zebra", WEDNESDAY, tier="genin")
     assert missing.text == task_intent.validate(
         Intent("task_archive", "reading"), "stop reading", WEDNESDAY, tier="genin").text
@@ -503,7 +503,7 @@ def test_a_declared_change_that_ran_nothing_says_so_with_the_reason(turn, db):
     task = db.add_task("reading", "daily")
     result = asyncio.run(turn.run("cancel reading today", [], draft="Done, skipped.",
                                   intent=Intent("task_skip_today", "reading")))
-    assert result.text.startswith("Nothing was changed.") and "could not carry out" in result.text
+    assert result.text.startswith("Nothing was changed.") and "couldn't do that" in result.text
     assert not db.task_skipped_on(task, db.task_day())
 
 
@@ -562,7 +562,7 @@ def test_add_water_plants_in_four_days_writes_nothing_and_asks(turn, db, intent)
     result = asyncio.run(turn.run("add water plants in four days",
                                   [block("task_add", {"task": intent.target})], intent=intent))
     assert not db.active_tasks_matching("water plants")
-    assert "Nothing was changed" in result.text and "What timing" in result.text and "four days" in result.text
+    assert "Nothing was changed" in result.text and "When do you want that?" in result.text and "four days" in result.text
 
 
 @pytest.mark.parametrize("said", [
@@ -572,7 +572,7 @@ def test_add_water_plants_in_four_days_writes_nothing_and_asks(turn, db, intent)
 def test_other_uncaptured_timing_writes_nothing_and_asks(turn, db, said):
     result = asyncio.run(turn.run(said, [block("task_add", {"task": "x"})],
                                   intent=Intent("task_add", said.removeprefix("add "))))
-    assert "Nothing was changed" in result.text and "What timing" in result.text
+    assert "Nothing was changed" in result.text and "When do you want that?" in result.text
     assert not db.active_tasks_matching("x")
 
 
@@ -642,3 +642,82 @@ def test_the_everyday_phrases_still_work(turn, db, monkeypatch):
     task = db.add_task("walking", "daily")
     asyncio.run(turn.run("cancel walking today", [block("task_skip_today", {"task": "walking"})]))
     assert ("task_skip_today", {"task": "walking"}) in [(n, a) for n, a in ran]
+
+
+# ── Title matching by meaning ──
+
+@pytest.mark.parametrize("said, title", [
+    ("add water to the cactus", "Water the cactus"),
+    ("add pick up the dry cleaning", "Pick up dry cleaning"),
+    ("add call mom", "Call Mom"),
+    ("add take out the trash", "Take out trash"),
+    ("add buy a gift for Jordan", "Buy gift for Jordan"),
+    ("add email the professor about the project", "Email professor about project"),
+    ("add walk the dogs", "Walk the dog"),
+    ("add reading every day", "reading"),
+])
+def test_a_title_that_means_what_he_said_is_accepted(db, said, title):
+    verdict = task_intent.validate(Intent("task_add", title, "every day" if "every day" in said else ""),
+                                   said, date(2026, 11, 25))
+    assert verdict.kind == "act", verdict.text
+    recurrence = "daily" if "every day" in said else None
+    assert verdict.gate.permits("task_add", {"task": title, **({"recurrence": "daily"} if recurrence else {})})
+
+
+@pytest.mark.parametrize("said, title", [
+    ("add water the cactus", "Water the garden"),
+    ("add call mom", "Call dad"),
+    ("add buy milk", "Buy milk and eggs"),
+    ("add reading", "Reading every day"),
+    ("add call mom", "Call"),
+])
+def test_a_title_that_adds_or_drops_a_word_is_refused(db, said, title):
+    verdict = task_intent.validate(Intent("task_add", title), said, date(2026, 11, 25))
+    assert verdict.kind != "act"
+    assert verdict.text.startswith("Nothing was changed.")
+
+
+def test_the_models_call_title_is_held_to_the_same_rule(db):
+    verdict = task_intent.validate(Intent("task_add", "water the cactus"), "add water to the cactus",
+                                   date(2026, 11, 25))
+    assert verdict.kind == "act"
+    assert verdict.gate.permits("task_add", {"task": "Water the Cactus"})
+    assert not verdict.gate.permits("task_add", {"task": "Water the garden"})
+    assert not verdict.gate.permits("task_add", {"task": "Water the cactus", "recurrence": "daily"})
+
+
+# ── F3: only timing rejections get the "When do you want that?" offer ──
+
+def test_non_timing_scheduler_reasons_are_not_timing():
+    import task_scheduling
+    from datetime import date
+    today = date(2026, 11, 27)
+    for said, title in [("change water plants to start on Monday", "water plants"),
+                        ('add "water plants', "water plants"),
+                        ("add water plants", "")]:
+        plan = task_scheduling.resolve_task_schedule(said, title=title, today=today)
+        assert plan.outcome != "supported" and plan.about_timing is False
+    plan = task_scheduling.resolve_task_schedule("add water plants at 5pm", title="water plants", today=today)
+    assert plan.about_timing is True
+
+
+def test_quote_mark_refusal_has_no_timing_question(turn, db):
+    result = asyncio.run(turn.run('add "water plants', [block("task_add", {"task": "water plants"})],
+                                  intent=Intent("task_add", "water plants")))
+    assert "Nothing was changed" in result.text and "When do you want that?" not in result.text
+    assert not db.active_tasks_matching("water plants")
+
+
+def test_a_followup_with_no_intent_reading_is_refused_safely():
+    """Owner decision: when the answer to a change question cannot be read, nothing is
+    written and nothing is answered as chat, where a model could claim the change."""
+    followup = task_intent.FollowUp("add milk", "Anything else?", "tell me a joke")
+    verdict = task_intent.validate(None, "tell me a joke", WEDNESDAY, followup=followup)
+    assert verdict.kind == "refuse" and verdict.gate is None
+    assert verdict.text == "Nothing was changed. I couldn't tell what you meant. Please say it again."
+
+
+def test_a_followup_question_is_still_answered_normally_when_the_intent_call_fails():
+    followup = task_intent.FollowUp("add milk", "Anything else?", "what's the weather?")
+    verdict = task_intent.validate(None, "what's the weather?", WEDNESDAY, followup=followup)
+    assert verdict.kind == "none"
