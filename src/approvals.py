@@ -453,8 +453,9 @@ def _mark_failed(row, approval_id, exc, now):
         conn.close()
 
 
-def claim_approved(kinds=None, now=None):
-    """Approved, unexpired requests, each handed out exactly once."""
+def claim_approved(kinds=None, now=None, limit=None):
+    """Approved, unexpired requests, each handed out exactly once. With a limit,
+    at most that many (oldest first); the rest stay approved."""
     now = _now(now)
     # The write lock is taken before the select, so two overlapping claims queue
     # up and the second finds nothing left; each update is also conditional on
@@ -466,6 +467,8 @@ def claim_approved(kinds=None, now=None):
             "SELECT * FROM approvals WHERE status = 'approved' ORDER BY id").fetchall()
         out = []
         for row in rows:
+            if limit is not None and len(out) >= limit:
+                break
             if kinds and row["kind"] not in kinds:
                 continue
             if row["kind"] == "reschedule_offer":

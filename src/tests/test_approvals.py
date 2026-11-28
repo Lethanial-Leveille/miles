@@ -55,6 +55,26 @@ def test_propose_then_approve_then_claim_once(db):
     assert approvals.claim_approved(now=T0 + timedelta(minutes=7)) == []
 
 
+def test_claim_limit_one_takes_oldest_and_leaves_the_rest(db):
+    ids = []
+    for i in range(2):
+        row, _ = _propose(dedupe_key=f"lim{i}", text=TEXT)
+        approvals.decide(row["id"], True, now=T0 + timedelta(minutes=1))
+        ids.append(row["id"])
+    first = approvals.claim_approved(now=T0 + timedelta(minutes=2), limit=1)
+    assert [c["id"] for c in first] == [ids[0]]
+    assert approvals.get(ids[1], now=T0 + timedelta(minutes=2))["status"] == "approved"
+    second = approvals.claim_approved(now=T0 + timedelta(minutes=3), limit=1)
+    assert [c["id"] for c in second] == [ids[1]]
+
+
+def test_claim_without_limit_takes_all(db):
+    for i in range(2):
+        row, _ = _propose(dedupe_key=f"nl{i}", text=TEXT)
+        approvals.decide(row["id"], True, now=T0 + timedelta(minutes=1))
+    assert len(approvals.claim_approved(now=T0 + timedelta(minutes=2))) == 2
+
+
 def test_a_repeat_dedupe_key_never_asks_again(db):
     row, _ = _propose()
     approvals.decide(row["id"], False, now=T0)

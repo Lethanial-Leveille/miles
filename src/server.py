@@ -986,11 +986,12 @@ def agent_propose(body: ApprovalProposal, user: str = Depends(get_agent_user)):
 
 
 @app.post("/agent/approvals/claim")
-def agent_claim(kinds: Optional[str] = None, user: str = Depends(get_agent_user)):
+def agent_claim(kinds: Optional[str] = None, limit: int = Query(None, ge=1, le=20),
+                user: str = Depends(get_agent_user)):
     if development():
         return {"approvals": []}
     wanted = set(kinds.split(",")) if kinds else None
-    return {"approvals": approvals.claim_approved(wanted)}
+    return {"approvals": approvals.claim_approved(wanted, limit=limit)}
 
 
 @app.post("/agent/approvals/{approval_id}/result")
