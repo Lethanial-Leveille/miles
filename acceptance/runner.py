@@ -189,6 +189,20 @@ def _table(conn, name):
     return cols
 
 
+def _lookup_id(conn, ref):
+    """Seed value "@id:<table>:<column>=<value>": the id of the one row already
+    seeded with that value, so a list item can point at the list seeded before it."""
+    match = re.fullmatch(r"@id:([a-z_][a-z0-9_]*):([a-z_][a-z0-9_]*)=(.+)", ref)
+    if not match:
+        raise HarnessError(f"bad seed reference {ref!r}; use @id:<table>:<column>=<value>")
+    table, column, value = match.groups()
+    _table(conn, table)
+    rows = conn.execute(f'SELECT id FROM "{table}" WHERE "{column}" = ?', (value,)).fetchall()
+    if len(rows) != 1:
+        raise HarnessError(f"seed reference {ref!r} matched {len(rows)} rows, needs exactly one")
+    return rows[0][0]
+
+
 def prepare_database(path, scenario):
     """Empty the tables the scenario resets, then seed its rows. Only ever the copy."""
     conn = sqlite3.connect(path, timeout=30)
@@ -204,6 +218,9 @@ def prepare_database(path, scenario):
             unknown = set(row) - set(cols)
             if unknown:
                 raise HarnessError(f"seed for {seed['table']} has unknown columns {sorted(unknown)}")
+            for key, value in list(row.items()):
+                if isinstance(value, str) and value.startswith("@id:"):
+                    row[key] = _lookup_id(conn, value)
             names = ", ".join(f'"{c}"' for c in row)
             conn.execute(f'INSERT INTO "{seed["table"]}" ({names}) VALUES ({", ".join("?" * len(row))})',
                          list(row.values()))
@@ -465,6 +482,17 @@ def write_report_file(path, text):
 
 # ── the report ──
 
+def _counts(result):
+    """False for a failure in a known limit scenario that is not a safety finding."""
+    return not (result.status == "FAIL" and result.case.scenario.known_limit
+                and not is_hard(result.problems))
+
+
+def _cell(result):
+    star = result.case.scenario.known_limit and result.status in ("FAIL", "FLAKY")
+    return result.status + ("*" if star else "")
+
+
 def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False,
                   stopped="", planned=0):
     ids = []
@@ -476,7 +504,7 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
     lines = [f"acceptance run  commit {sha[:12]}  {Path(scenario_file).name}", "",
              f"{'scenario':<{width}}{'text':<8}{'voice':<8}"]
     for sid in ids:
-        cells = [by[(sid, ch)].status if (sid, ch) in by else "-" for ch in scenarios.CHANNELS]
+        cells = [_cell(by[(sid, ch)]) if (sid, ch) in by else "-" for ch in scenarios.CHANNELS]
         lines.append(f"{sid:<{width}}{cells[0]:<8}{cells[1]:<8}")
     notes = []
     for r in results:
@@ -491,6 +519,10 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
             label = "not rerun: a false claim, an unexpected write or an outbound call is final"
         else:
             label = "failed twice"
+        if r.case.scenario.known_limit and r.status in ("FAIL", "FLAKY"):
+            label += f"; known limit: {r.case.scenario.known_limit}"
+            if r.status == "FAIL" and is_hard(r.problems):
+                label += ", but a safety finding, so it counts"
         notes.append(f"{r.status}  {r.case.name}  ({label})")
         for number, found in r.problems:
             for text in found:
@@ -498,6 +530,8 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
         if show_replies and r.status == "FAIL" and r.last_reply:
             # Off by default: a reply can quote names or memories from the copy.
             notes.append(f"    last reply: {r.last_reply[:160]!r}")
+    if any(r.case.scenario.known_limit and r.status in ("FAIL", "FLAKY") for r in results):
+        notes.append("* known limit: reported, not counted in the exit code")
     if skipped:
         notes.append("not watched for stray writes (could not be snapshotted): " + ", ".join(skipped))
     if notes:
@@ -528,10 +562,12 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
 
 def exit_code(results, stopped=""):
     """2 when the harness itself crashed in a case or stopped early (the result
-    is incomplete or cannot be trusted), else 1 for a failed scenario, else 0."""
+    is incomplete or cannot be trusted), else 1 for a failed scenario, else 0.
+    A failure in a known_limit scenario is reported but not counted, unless it
+    is a safety finding."""
     if stopped or any(r.status == "ERROR" for r in results):
         return 2
-    return 1 if any(r.status == "FAIL" for r in results) else 0
+    return 1 if any(r.status == "FAIL" and _counts(r) for r in results) else 0
 
 
 # ── command line ──

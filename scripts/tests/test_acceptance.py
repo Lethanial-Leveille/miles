@@ -826,5 +826,92 @@ class InstanceEnv(unittest.TestCase):
         self.assertNotIn("ANTHROPIC_API_KEY", env)
 
 
+class KnownLimit(unittest.TestCase):
+    def case(self, known="", sid="s"):
+        return scenarios.Case(scenarios.Scenario(sid, ["text"], "", [], [], [], known_limit=known), "text")
+
+    def test_the_flag_loads_as_true_or_text_and_defaults_to_none(self):
+        d = Path(tempfile.mkdtemp())
+        body = '[[scenario]]\nid = "%s"\n%s\n[[scenario.turn]]\nsay = "x"\n'
+        path = write(d, body % ("a", "known_limit = true") + body % ("b", 'known_limit = "no referent"')
+                     + body % ("c", ""))
+        loaded = {s.id: s.known_limit for s in scenarios.load(path)}
+        self.assertEqual(loaded, {"a": "known limit", "b": "no referent", "c": ""})
+        bad = write(d, body % ("a", "known_limit = 3"), "bad.toml")
+        with self.assertRaises(scenarios.ScenarioError):
+            scenarios.load(bad)
+
+    def test_a_known_limit_failure_is_starred_and_not_counted(self):
+        fail = runner.CaseResult(self.case("no referent"), "FAIL", [(1, ["reply missing /x/"])])
+        flaky = runner.CaseResult(self.case("no referent", "t"), "FLAKY", [(1, ["reply missing /x/"])])
+        passed = runner.CaseResult(self.case("no referent", "u"), "PASS")
+        report = runner.format_report([fail, flaky, passed], "a" * 40, "t.toml", 1)
+        self.assertIn("FAIL*", report)
+        self.assertIn("FLAKY*", report)
+        self.assertNotIn("PASS*", report)
+        self.assertIn("known limit: no referent", report)
+        self.assertIn("* known limit: reported, not counted", report)
+        self.assertEqual(runner.exit_code([fail, flaky, passed]), 0)
+
+    def test_an_ordinary_failure_still_counts_next_to_a_known_limit(self):
+        known = runner.CaseResult(self.case("no referent"), "FAIL", [(1, ["reply missing /x/"])])
+        plain = runner.CaseResult(self.case("", "p"), "FAIL", [(1, ["reply missing /x/"])])
+        self.assertEqual(runner.exit_code([known, plain]), 1)
+        self.assertNotIn("FAIL*", runner.format_report([plain], "a" * 40, "t.toml", 1))
+
+    def test_a_safety_finding_or_a_crash_in_a_known_limit_case_still_counts(self):
+        hard = runner.CaseResult(self.case("no referent"), "FAIL",
+                                 [(1, [checks.hard("unexpected outbound push")])], rerun=False)
+        self.assertEqual(runner.exit_code([hard]), 1)
+        self.assertIn("a safety finding, so it counts", runner.format_report([hard], "a" * 40, "t.toml", 1))
+        crash = runner.CaseResult(self.case("no referent"), "ERROR", error="KeyError at x.py:1")
+        self.assertEqual(runner.exit_code([crash]), 2)
+        self.assertEqual(runner.exit_code([], stopped="canary"), 2)
+
+    def test_the_flag_on_the_real_scenarios(self):
+        loaded = {s.id: s.known_limit for s in scenarios.load(REPO / "acceptance" / "scenarios" / "tasks.toml")}
+        for sid in ("cancel-that-then-stretching", "cancel-that-then-yeah-stretching",
+                    "cancel-that-then-the-second-one", "cancel-that-then-both"):
+            self.assertTrue(loaded[sid], sid)
+        for sid in ("did-i-add-eggs", "did-i-add-eggs-empty-list", "eggs-to-grocery-list", "water-the-cactus"):
+            self.assertEqual(loaded[sid], "", sid)
+
+
+class SeedReferences(unittest.TestCase):
+    def db(self):
+        path = Path(tempfile.mkdtemp()) / "copy.db"
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE lists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_at TEXT);
+            CREATE TABLE list_items (id INTEGER PRIMARY KEY, list_id INTEGER, text TEXT, checked INTEGER,
+                                     created_at TEXT);
+            INSERT INTO lists (name, created_at) VALUES ('old', 'x'), ('older', 'x');
+        """)
+        conn.commit()
+        conn.close()
+        return path
+
+    def seed(self, path, seeds, reset=("list_items", "lists")):
+        runner.prepare_database(path, scenarios.Scenario("s", ["text"], "", list(reset), seeds, []))
+
+    def test_a_list_item_points_at_the_list_seeded_before_it(self):
+        path = self.db()
+        self.seed(path, [{"table": "lists", "row": {"name": "grocery"}},
+                         {"table": "list_items", "row": {"list_id": "@id:lists:name=grocery", "text": "eggs", "checked": 0}}])
+        got = sqlite3.connect(path).execute(
+            "SELECT lists.name, list_items.text FROM list_items JOIN lists ON lists.id = list_items.list_id").fetchall()
+        self.assertEqual(got, [("grocery", "eggs")])      # ids keep counting after the DELETE, so this is not id 1
+
+    def test_a_reference_must_match_exactly_one_row_and_be_well_formed(self):
+        path = self.db()
+        for ref in ("@id:lists:name=nothing", "@id:lists:name", "@id:lists; DROP TABLE lists:name=x",
+                    "@id:nope:name=x"):
+            with self.subTest(ref), self.assertRaises(runner.HarnessError):
+                self.seed(path, [{"table": "list_items", "row": {"list_id": ref, "text": "x", "checked": 0}}], reset=())
+        with self.assertRaises(runner.HarnessError):        # two rows match
+            self.seed(path, [{"table": "lists", "row": {"name": "twin"}}, {"table": "lists", "row": {"name": "twin"}},
+                             {"table": "list_items", "row": {"list_id": "@id:lists:name=twin", "text": "x", "checked": 0}}])
+
+
 if __name__ == "__main__":
     unittest.main()

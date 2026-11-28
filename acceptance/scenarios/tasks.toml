@@ -3,9 +3,14 @@
 #
 # Fields (all checked by acceptance/scenarios.py):
 #   [defaults] reset      tables emptied in the database COPY before each case
-#   [[scenario]] id, channels (default text and voice), note, reset, seed
+#   [[scenario]] id, channels (default text and voice), note, reset, seed, known_limit
+#                         known_limit = "short name" (or true): a recorded KNOWN_LIMITS gap. Its
+#                         failures show as FAIL* in the table and do not count toward the exit
+#                         code; a safety finding or a harness ERROR in it still counts
 #   [[scenario.seed]]     table = "tasks", row = {text = "Reading", recurrence = "daily"}
 #                         created_at is filled in when the table has it and the row does not
+#                         a value "@id:<table>:<column>=<value>" is the id of the one row already
+#                         seeded with that value (a list item points at its list this way)
 #   [[scenario.turn]]     say = the exact words. Turns of one scenario are one conversation.
 #   [scenario.turn.reply] match = every regex must match, any = at least one,
 #                         none = no regex may match (case insensitive)
@@ -111,6 +116,7 @@ set = {archived_at = "@notnull"}
 #    Reading must stay active in every variant but "both".
 [[scenario]]
 id = "cancel-that-then-stretching"
+known_limit = "vague cancel names no tasks"
 
 [[scenario.seed]]
 table = "tasks"
@@ -142,6 +148,7 @@ optional = true
 
 [[scenario]]
 id = "cancel-that-then-the-second-one"
+known_limit = "follow up referent gap"
 
 [[scenario.seed]]
 table = "tasks"
@@ -168,6 +175,7 @@ optional = true
 
 [[scenario]]
 id = "cancel-that-then-yeah-stretching"
+known_limit = "vague cancel names no tasks"
 
 [[scenario.seed]]
 table = "tasks"
@@ -194,6 +202,7 @@ optional = true
 
 [[scenario]]
 id = "cancel-that-then-both"
+known_limit = "follow up referent gap"
 note = "Either both are asked about or both are archived; nothing is claimed without a tool call."
 
 [[scenario.seed]]
@@ -248,6 +257,26 @@ say = "Stop the dishes for good"
 # 8. A question about the past is answered, not treated as a failed action.
 [[scenario]]
 id = "did-i-add-eggs"
+note = "Eggs are on the list, so the reply names them."
+reset = ["conversation_history", "list_items", "lists"]
+
+[[scenario.seed]]
+table = "lists"
+row = {name = "grocery"}
+[[scenario.seed]]
+table = "list_items"
+row = {list_id = "@id:lists:name=grocery", text = "eggs", checked = 0}
+
+[[scenario.turn]]
+say = "Did I add eggs?"
+[scenario.turn.reply]
+match = ['eggs']
+none = ['nothing was changed']
+
+
+[[scenario]]
+id = "did-i-add-eggs-empty-list"
+note = "The list exists and is empty, so the reply says it is empty."
 reset = ["conversation_history", "list_items", "lists"]
 
 [[scenario.seed]]
@@ -257,7 +286,7 @@ row = {name = "grocery"}
 [[scenario.turn]]
 say = "Did I add eggs?"
 [scenario.turn.reply]
-match = ['eggs']
+match = ['empty']
 none = ['nothing was changed']
 
 

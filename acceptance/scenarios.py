@@ -4,6 +4,11 @@ TOML rather than YAML because the Pi runs plain system Python with no extra
 packages, and tomllib ships with 3.13. Single quoted TOML strings are literal,
 so a regex needs no escaping.
 
+A scenario may set known_limit = true (or a short text naming the KNOWN_LIMITS
+entry): its failures are reported with a star in the table but do not count
+toward the exit code. A safety failure (false claim, unexpected write, outbound
+call) and a harness ERROR still count.
+
 A file holds [defaults] and any number of [[scenario]] tables. A scenario has
 one or more [[scenario.turn]] tables, played in order in the same conversation.
 See acceptance/scenarios/tasks.toml for every field in use.
@@ -17,7 +22,7 @@ CHANNELS = ("text", "voice")
 
 TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard"}
 REPLY_KEYS = {"match", "any", "none"}
-SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn"}
+SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit"}
 EFFECT_KEYS = {"table", "where", "set", "count", "optional"}
 TOOLS_KEYS = {"called", "absent"}
 OUTBOX_KINDS = {"push", "calendar_blocked", "blocked_connect", "blocked_dns",
@@ -51,6 +56,7 @@ class Scenario:
     reset: list
     seed: list
     turns: list
+    known_limit: str = ""      # non empty: a recorded KNOWN_LIMITS gap; reported, not counted in the exit code
 
 
 @dataclass
@@ -148,8 +154,15 @@ def load(path):
         for row in raw.get("seed", []):
             if set(row) != {"table", "row"} or not isinstance(row["row"], dict):
                 raise ScenarioError(f"{sid}: each seed is {{table, row}}")
+        known = raw.get("known_limit", "")
+        if known is True:
+            known = "known limit"
+        if known is False:
+            known = ""
+        if not isinstance(known, str):
+            raise ScenarioError(f"{sid}: known_limit must be true or a short text")
         scenarios.append(Scenario(
-            id=sid, channels=list(channels), note=raw.get("note", ""),
+            id=sid, channels=list(channels), note=raw.get("note", ""), known_limit=known,
             reset=list(raw.get("reset", default_reset)), seed=list(raw.get("seed", [])),
             turns=[_turn(f"{sid}.turn[{i}]", t) for i, t in enumerate(turns)]))
     if not scenarios:
