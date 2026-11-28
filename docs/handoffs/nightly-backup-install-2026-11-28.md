@@ -2,6 +2,17 @@
 
 Install after the Tasks deploy is finished and verified. Do not proceed until Tasks is confirmed live.
 
+
+## Install log and corrections (Nov 28 2026)
+
+The Pi side was installed after the deploy of `21e6434` and the first backup ran and verified (`20261128-141635`). Three things in the steps below were wrong or missing; the steps are left as written so the log is honest.
+
+1. **Add before Pi step 2: `chmod 700 ~/miles/data ~/miles/data/backups`.** The backup code refuses any directory in that chain that is writable by group or other (`src/nightly_backup.py`, `_directory`: `info.st_mode & 0o022`). Both were 775, so `--enable-monitoring` and the nightly run would have failed. 700 is the most private mode the check accepts. The same night `miles.db` and the two `.pre-mig` copies in `data/` were set to 600; they were 644.
+2. **Deploying first sends one false alarm.** `miles-agent-watchdog` is a timer driven oneshot that runs whatever code is on disk. It ran 11 seconds after the restart, found the 775 directories, and pushed "Backup monitoring configuration is missing or invalid." The alert resolved by itself once monitoring was enabled. Do the chmod and Pi step 2 right after the deploy, before anything else.
+3. **Mac step 2: the pin `path` is a Mac path, not the Pi path.** `scripts/backup_pull.py` reads and executes the pinned file locally. It was changed to a copy at `~/.config/miles-evallo/nightly_backup.py` (mode 600, same bytes and same sha256 as the deployed file). With the Pi path the job failed with the generic "pull configuration invalid". Refresh that copy and the pin whenever the Pi's `src/nightly_backup.py` changes. `HostName` in the SSH entry is the Pi's Tailscale address.
+
+Pi steps 3 to 8 ran as written, with the Python SQLite backup API in place of `sqlite3 .backup` in step 1. The watchdog unit change was only the two `MILES_BACKUP_MONITORING` lines. The Mac steps 3 to 5 (installer, loaded job, first pull) were left for the owner's go ahead because `RunAtLoad` is true, so loading the job pulls once at once.
+
 ## Branches to merge
 
 | Branch | Into | Who |
