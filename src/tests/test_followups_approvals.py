@@ -703,3 +703,23 @@ def test_result_route_survives_a_failed_offer_push_and_the_offer_is_still_due(cl
     assert r.status_code == 200
     (offer,) = approvals.unpushed_offers()
     assert offer["kind"] == "reschedule_offer"
+
+
+def test_a_losing_yes_returns_the_real_skipped_row(db, monkeypatch):
+    """The task add fails, and a Skip that queued behind the tap won: the tap gets
+    the real current row (skipped), not a made up success."""
+    offer = _offer_row()
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    real_mark = approvals._mark_failed
+
+    def skip_wins(row, approval_id, exc, now):
+        approvals.decide(approval_id, False, now=now)
+        return real_mark(row, approval_id, exc, now)         # row is settled: returns False
+    monkeypatch.setattr(database, "add_task", boom)
+    monkeypatch.setattr(approvals, "_mark_failed", skip_wins)
+    got = approvals.choose(offer["id"], "Yes", now=T0)
+    assert got["status"] == "skipped" and got["result"] != "task added"
+    conn = sqlite3.connect(database.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0

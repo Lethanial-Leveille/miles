@@ -422,7 +422,9 @@ def _followup_alerts(conn, now):
         # The event stays (once only), but a result recorded since the reservation
         # means the alert would be wrong, so the push is skipped.
         cur = conn.execute("SELECT status FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-        if event == "unreported_alerted" and (cur is None or cur["status"] != "claimed"):
+        # Same for the waiting alert: if the Mac claimed it since, it is no longer waiting.
+        want = {"unreported_alerted": "claimed"}.get(event, "approved")
+        if cur is None or cur["status"] != want:
             continue
         _push(title, body, data={"approval_id": approval_id},
               collapse_id=f"followup-{approval_id}-{event}")

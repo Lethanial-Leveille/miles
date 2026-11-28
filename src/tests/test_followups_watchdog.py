@@ -228,3 +228,19 @@ def test_unreported_normal_case_sends_exactly_once(db, pushes):
     W.check(now=T0 + timedelta(minutes=12))
     W.check(now=T0 + timedelta(minutes=13))
     assert len(pushes) == 1
+
+
+def test_a_claim_between_reservation_and_send_sends_no_waiting_alert(db, monkeypatch, pushes):
+    aid = tapped("Completed")
+    real = W._reserve_followup_alert
+
+    def reserve_then_claim(conn, approval_id, now):
+        due = real(conn, approval_id, now)
+        approvals.claim_approved(now=now)
+        return due
+    monkeypatch.setattr(W, "_reserve_followup_alert", reserve_then_claim)
+    assert W.check(now=T0 + timedelta(minutes=6)) == []
+    assert pushes == []
+    conn = sqlite3.connect(database.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM approval_events WHERE approval_id = ? "
+                        "AND event = 'waiting_alerted'", (aid,)).fetchone()[0] == 1
