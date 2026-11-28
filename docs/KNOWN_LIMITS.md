@@ -155,3 +155,12 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 - **Note** `files/acceptance/runner.py:362` instance.read_tools() and wait_warm() call _http outside the per-turn try, so a 404 from an older commit or a timeout ends the whole run with an unhandled exception instead of failing one case. (found by the review loop at 5ddb60b)
 
 - **Note** `files/acceptance/scenarios/tasks.toml:264` Scenario 8b seeds a history that says 'Stopped the daily task: Stretching.' but leaves Stretching active, then expects it in the list. That state cannot come from real use, so the scenario hides how a real archived task would show up. (found by the review loop at 5ddb60b)
+- **Note** `docs/TUTORING_PHASE4_CONTRACT.md:40` The contract requires the E1 privacy exception in both permanent rule files, but the patch updates only the roadmap. (found by the review loop at 0df12ab)
+
+- **Should fix** `src/server.py:963` Proposal deduplication protects the database row but allows two concurrent pushes for it. (found by the review loop at 0df12ab)
+
+- **Should fix** `src/approvals.py:642` The push reservation checks delivery history without rechecking whether the offer is still pending and unexpired. (found by the review loop at 0df12ab)
+
+- **Should fix** `src/agent_watchdog.py:296` The retry handler writes the full push exception message to the watchdog log. (found by the review loop at 0df12ab)
+
+- **Should fix** `src/tests/test_followups_approvals.py:40` The HTTP fixture subtracts 30 minutes in Eastern local time and can produce a future session end during the spring clock change. (found by the review loop at 0df12ab)
