@@ -216,6 +216,37 @@ def _backup_monitor_alert(conn, now, job, reason):
     return [cur.lastrowid] if cur.rowcount else []
 
 
+_DISK_JOB = "backup_disk_low"
+
+
+def _check_disk_low(conn, now, data):
+    try:
+        root = nightly_backup.pi_root(data)
+        free = nightly_backup.disk_free(root)
+    except nightly_backup.LOCAL_ERRORS:
+        return
+    if free is None:
+        return
+    new_alert_id = None
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if free < nightly_backup.DISK_LOW_BYTES:
+            free_gib = free / 1024 ** 3
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO watchdog_alerts (job, day, reason, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (_DISK_JOB, now.date().isoformat(),
+                 f"Pi backup disk low: {free_gib:.1f} GiB free.", _iso(now)))
+            if cur.rowcount:
+                new_alert_id = cur.lastrowid
+        else:
+            conn.execute("UPDATE watchdog_alerts SET resolved_at = ? "
+                         "WHERE job = ? AND resolved_at IS NULL",
+                         (_iso(now), _DISK_JOB))
+    if new_alert_id is not None:
+        _alert_push(conn, new_alert_id)
+
+
 def _pi_report_state(conn):
     return [tuple(row) for row in conn.execute(
         "SELECT day, reported_at, ok, detail FROM agent_jobs "
@@ -256,6 +287,7 @@ def _backup_alerts(conn, now, activated, observed_pi, before_scan):
 def _check_backup_age(conn, now):
     data = Path(database.DB_PATH).parent
     required = "MILES_BACKUP_MONITORING" in os.environ
+    activated = None
     try:
         activated = nightly_backup.monitoring_since(data, now=now, required=required)
     except nightly_backup.LOCAL_ERRORS:
@@ -269,6 +301,8 @@ def _check_backup_age(conn, now):
         except nightly_backup.LOCAL_ERRORS:
             latest = None
         alert_ids = _backup_alerts(conn, now, activated, latest[0] if latest else None, before_scan)
+    if not nightly_backup.PRUNING_ENABLED and activated is not None:
+        _check_disk_low(conn, now, data)
     return [_alert_push(conn, alert_id) for alert_id in alert_ids]
 
 
@@ -311,8 +345,9 @@ def check(now=None):
 def _alert_push(conn, alert_id):
     a = conn.execute("SELECT * FROM watchdog_alerts WHERE id = ?", (alert_id,)).fetchone()
     day = datetime.strptime(a["day"], "%Y-%m-%d").strftime("%a %b %-d")
-    backup_alert = a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor")
-    if a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor":
+    backup_alert = a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor"
+                                                or a["job"] == _DISK_JOB)
+    if a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor" or a["job"] == _DISK_JOB:
         body = a["reason"]
     elif a["job"] in FAILURE_ONLY_JOBS:
         body = f"{FAILURE_ONLY_JOBS[a['job']]} failed on {day}. {a['reason']}"
@@ -349,7 +384,9 @@ def decide(alert_id, decision, now=None):
         a = conn.execute("SELECT * FROM watchdog_alerts WHERE id = ?", (alert_id,)).fetchone()
         if a is None:
             raise AlertError(404, "No such alert.")
-        if decision == "retry" and (a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS or a["job"] == "backup_monitor")):
+        if decision == "retry" and (a["job"] in BACKUP_JOBS or (a["job"] in STALE_BACKUPS
+                                                                   or a["job"] == "backup_monitor"
+                                                                   or a["job"] == _DISK_JOB)):
             raise AlertError(422, "Run backup retries manually.")
         if a["resolved_at"]:
             return {"status": "already_done", "message": "That job has since run on its own."}

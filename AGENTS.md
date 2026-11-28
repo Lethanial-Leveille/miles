@@ -57,6 +57,10 @@ Otherwise decide, record the reason and keep going.
 - Do not add new workflow documents unless he asks.
 - The final report has five parts: built, found, fixed, deferred, questions for him.
 
+## Reviewer selection (until Dec 27 2026)
+
+Default to the Claude reviewer for all tiers. Use Codex only when the tier is Large and its 5-hour window is at or below 80 percent. If the Codex window is above 80 percent on a Large task, use the Claude reviewer and do not stop to wait for the reset. Added Nov 27 2026, expires Dec 27 2026 — revert to the normal Codex / Claude split after that date.
+
 ## Switching agents
 
 Either agent can pick up an approved assignment. Use the [continuation procedure](docs/SESSION_START.md) and the existing contract, branch, handoff and test evidence. Keep one active writer per worktree. A change of agent carries forward all approved scope, holds and permission limits.

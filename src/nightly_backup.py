@@ -31,6 +31,9 @@ MONITORING = ".monitoring-since"
 ROLLOUT = ".nightly-backup-enabled"
 RETENTION_CLOCK = ".retention-clock"
 RETENTION_PENDING = ".retention-pending"
+# Disabled until the cleanup and inventory TOCTOU defects in KNOWN_LIMITS are fixed.
+PRUNING_ENABLED = False
+DISK_LOW_BYTES = 2 * 1024 ** 3  # 2 GiB: alert before the 1 GiB creation guard fires
 MANIFEST_FIELDS = {
     "name", "created_at", "producer_offset_seconds", "files", "schema_version",
     "table_count", "deployed_commit", "integrity", "restore_test", "calendar_roles",
@@ -131,6 +134,14 @@ def _pi_directory(data, *, create=False):
 def pi_root(data, *, create=False):
     with _pi_directory(data, create=create) as (root, _, __):
         return root
+
+
+def disk_free(root):
+    """Return free bytes on the volume holding root, or None on error."""
+    try:
+        return shutil.disk_usage(root).free
+    except OSError:
+        return None
 
 
 @contextmanager
@@ -685,11 +696,12 @@ def _create_set(data, root, now, clock_sample, check, root_fd):
             if not any(path == destination for _, path in sets):
                 raise BackupError("new set failed retention verification")
             check()
-            if sampled is None:
-                raise BackupError("backup clock unavailable")
-            eligible = aged_for_retention(root, candidates, created, sampled)
-            prune(root, sets, keep=3, eligible=eligible, check=check, root_fd=root_fd)
-            check()
+            if PRUNING_ENABLED:
+                if sampled is None:
+                    raise BackupError("backup clock unavailable")
+                eligible = aged_for_retention(root, candidates, created, sampled)
+                prune(root, sets, keep=3, eligible=eligible, check=check, root_fd=root_fd)
+                check()
             complete_retention(root)
         except (*LOCAL_ERRORS, KeyboardInterrupt):
             return False, f"{name} verified; retention failed"

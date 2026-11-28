@@ -182,7 +182,8 @@ def test_scratch_row_count_mismatch_discards_scratch_and_stage(layout, monkeypat
     assert {p.name for p in layout[1].iterdir()} == {".lock", ".work-lock"}
 
 
-def test_pi_retention_cutoff_floor_and_incomplete_set(layout):
+def test_pi_retention_cutoff_floor_and_incomplete_set(layout, monkeypatch):
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
     data, root = layout
     old = [make(layout, NOW - timedelta(days=age)) for age in (22, 21, 20)]
     (data / "calendar_roles.json").unlink()
@@ -260,7 +261,8 @@ def test_changed_manifest_time_is_rejected_before_inventory(layout, hours):
     assert not backup.verified_sets(path.parent, now=NOW)
 
 
-def test_forward_clock_jump_does_not_prune_on_current_or_following_run(layout):
+def test_forward_clock_jump_does_not_prune_on_current_or_following_run(layout, monkeypatch):
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
     old = [make(layout, NOW - timedelta(days=days)) for days in (3, 2, 1)]
     make(layout, NOW + timedelta(days=30), elapsed=NOW, retention_ok=False)
     make(layout, NOW + timedelta(days=31), elapsed=NOW + timedelta(days=1), retention_ok=False)
@@ -349,6 +351,38 @@ def test_refuses_linked_backup_parent_and_marker(layout, tmp_path):
     assert backup.verified_sets(root) == []
 
 
+def test_pruning_disabled_keeps_all_sets(layout, monkeypatch):
+    # With PRUNING_ENABLED=False, no sets are deleted even when more than 3 exist
+    # and some are older than 14 days.
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", False)
+    old = [make(layout, NOW - timedelta(days=age)) for age in (20, 19, 18, 17)]
+    ok, detail = backup.create_set(*layout, now=NOW,
+                                   clock_sample=lambda: ("synthetic-boot", int(NOW.timestamp() * 10**9)))
+    assert ok is True, detail
+    present = {p for _, p in backup.verified_sets(layout[1])}
+    for path in old:
+        assert path in present, f"Set {path.name} was pruned but PRUNING_ENABLED is False"
+    newest = layout[1] / NOW.strftime("%Y%m%d-%H%M%S")
+    assert newest in present
+
+
+def test_pruning_enabled_prunes(layout, monkeypatch):
+    # With PRUNING_ENABLED=True, sets older than 14 days that have been witnessed
+    # for 14 elapsed kernel days become eligible and are pruned beyond the keep=3 floor.
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
+    boot = "synthetic-boot"
+    old = [make(layout, NOW - timedelta(days=age),
+                elapsed=NOW - timedelta(days=age), boot=boot) for age in (22, 21, 20)]
+    ok, detail = backup.create_set(*layout, now=NOW,
+                                   clock_sample=lambda: (boot, int(NOW.timestamp() * 10**9)))
+    assert ok is True, detail
+    sets = backup.verified_sets(layout[1])
+    # Keep floor is 3; the fourth (oldest) set must have been pruned.
+    assert len(sets) == 3
+    present_paths = {p for _, p in sets}
+    assert old[0] not in present_paths, "Oldest set should have been pruned"
+
+
 def test_read_uses_the_same_descriptor_if_roles_path_is_substituted(layout, monkeypatch):
     data, _ = layout
     original = backup._require_info
@@ -406,6 +440,7 @@ with b._workspace(Path(sys.argv[2]), sys.argv[3]) as work:
 def test_pruning_failure_reports_publication_separately(layout, monkeypatch):
     from unittest.mock import Mock
 
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
     monkeypatch.setattr(backup, "prune", Mock(side_effect=OSError("synthetic sensitive detail")))
     path = make(layout, retention_ok=False)
     assert backup.verify_set(path)
@@ -441,7 +476,8 @@ def test_restore_checkpoint_records_empty_rebuilt_state(layout, tmp_path):
     assert not list(rebuilt.iterdir())
 
 
-def test_smaller_forward_jump_cannot_expire_a_set_one_minute_early(layout):
+def test_smaller_forward_jump_cannot_expire_a_set_one_minute_early(layout, monkeypatch):
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
     victim_at = NOW - timedelta(days=14) + timedelta(minutes=1)
     victim = make(layout, victim_at)
     for hours in (72, 48, 24):
@@ -450,7 +486,8 @@ def test_smaller_forward_jump_cannot_expire_a_set_one_minute_early(layout):
     assert victim.exists()
 
 
-def test_reboot_and_missing_clock_witness_start_age_again(layout):
+def test_reboot_and_missing_clock_witness_start_age_again(layout, monkeypatch):
+    monkeypatch.setattr(backup, "PRUNING_ENABLED", True)
     victim = make(layout, NOW - timedelta(days=45))
     for age in (2, 1):
         make(layout, NOW - timedelta(days=age))
