@@ -143,3 +143,11 @@ Labels compare this branch with production (`main` at 51676b9), measured by runn
 - **Should fix** `src/brain.py` (latency, found Nov 28 2026) On a question, `task_intent.validate` returns "none" whatever the model recorded, yet the intent call (about 1.1 s) still runs first because the wide check flagged the words ("list", "today", "calendar", "reminders"). Skipping the call for a plain question would save that second on every such turn. Not done: it changes which turns are held and flagged, which wants its own review.
 
 - **Note** `src/database.py` Migration 051 adds `timing_log.intent_ms` and `retrieval_ms` (REAL, nullable). Code from before it keeps working on a schema 51 database, so a rollback of the code needs no restore.
+
+- **Note** `files/src/timing.py:290` The timing record is one per process, and mark, note_intent and stopwatch write to whichever record is open, so a second app turn that is not timed puts its stage times into the first turn's row. (found by the review loop at 5ddb60b)
+
+- **Note** `files/acceptance/scenarios/tasks.toml:293` max_seconds = 4 is a wall clock limit on a real Claude turn that includes the intent call of about 1.1 s, a first round, a tool and possibly a second round, so it will often fail on network variance. (found by the review loop at 5ddb60b)
+
+- **Note** `files/acceptance/runner.py:362` instance.read_tools() and wait_warm() call _http outside the per-turn try, so a 404 from an older commit or a timeout ends the whole run with an unhandled exception instead of failing one case. (found by the review loop at 5ddb60b)
+
+- **Note** `files/acceptance/scenarios/tasks.toml:264` Scenario 8b seeds a history that says 'Stopped the daily task: Stretching.' but leaves Stretching active, then expects it in the list. That state cannot come from real use, so the scenario hides how a real archived task would show up. (found by the review loop at 5ddb60b)
