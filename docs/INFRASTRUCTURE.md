@@ -581,3 +581,119 @@ the phone, never coordinates.
 
 - Why a failed turn must not kill the voice loop, and why the boundary is not in `brain.py`: [BRAIN.md](BRAIN.md#failure-boundaries)
 - What broke and how it was found: [INCIDENTS.md](INCIDENTS.md)
+
+## Deploy step: the Mac's nightly backup verifier pin
+
+The Mac's pull (`scripts/backup_pull.py` in the Mac repo, launch agent `com.lethanial.miles-backup-pull`, daily at 04:40) executes a local, pinned copy of the Pi's `src/nightly_backup.py` to verify each set, and refuses to run if the file or its hash no longer matches. The pin is `~/.config/miles-evallo/backup_verifier.json` (`path` is a Mac path, `sha256` the file's hash) and the file is `~/.config/miles-evallo/nightly_backup.py`, both mode 600.
+
+**Whenever a deploy changes `src/nightly_backup.py`, add these steps to its deploy plan, after the deploy and before the next 04:40:**
+
+1. Copy the deployed file to the Mac and compare it with the Pi's: `ssh miles-pi 'sha256sum ~/miles/src/nightly_backup.py'` must equal the hash of the copy.
+2. Replace `~/.config/miles-evallo/nightly_backup.py` with it (mode 600) and set `sha256` in `backup_verifier.json` to the same hash.
+3. Run one manual pull with the launch agent's interpreter, not the system `python3` (which has no `httpx`, so the report step fails after the copy):
+   `~/PersonalProjects/miles-evallo-mac/.venv-evallo/bin/python -I ~/PersonalProjects/miles-evallo-mac/scripts/backup_pull.py`
+   Expect `<set name> verified` or `already verified`, exit 0, and a `POST /agent/jobs/report 200` in the Pi's `miles-server` journal. `pull configuration invalid` means the pin or the copy is wrong.
+
+The Pi side needs `data` and `data/backups` to be mode 700 (the code rejects group or other write), and the watchdog raises one alert a day, then clears it, if the markers or modes are wrong.
+
+## Restore from a nightly backup
+
+Nightly sets are under `data/backups/nightly/` on the Pi and
+`~/miles-backups/nightly/` on the Mac. Treat the whole set as confidential.
+From a trusted backend checkout, pick the newest complete set that passes
+`python3 scripts/nightly_backup.py --verify <set-dir>`. This command checks
+hashes and restores a scratch database using SQLite alone. It loads no
+application configuration and does not contact notification providers.
+A database only salvage set is incomplete and needs a separate recovery decision.
+
+### Enable monitoring and handle clock failures
+
+During a separately approved rollout, configure the installed watchdog unit
+with `MILES_BACKUP_MONITORING` set, as in the checked in service. Confirm the
+running scheduler uses that unit. Run
+`python3 scripts/nightly_backup.py --enable-monitoring` as the backup service
+account before enabling the backup timer or the Mac pull. It writes matching
+private start records at `data/.nightly-backup-enabled` and
+`data/backups/nightly/.monitoring-since`, both outside SQLite. Preserve both.
+The watchdog detects missing or damaged records even if the entire backup
+directory disappears. Restore a lost record from a verified copy or recover
+activation explicitly with the owner's approval. Repeating the enable command
+with intact records preserves the original start time.
+
+Age based pruning on the Pi requires both a valid manifest age and evidence
+that the exact verified manifest has been present for fourteen elapsed days
+on the current Linux boot clock. A reboot or missing witness state restarts
+the observation period and may keep additional copies. Wall clock jumps
+that disagree with elapsed time block pruning, preserve the published set
+and report retention failure. An interrupted post publication run also
+leaves a durable intent, which an idempotent retry reports as incomplete.
+Before recovering from clock damage, stop the backup timer and active
+service, confirm the Pi time independently and preserve the old
+`data/backups/nightly/.retention-clock` privately. A separately approved
+reset can archive that state and let the next run build new witnesses.
+Do not edit elapsed evidence to make old sets eligible sooner.
+
+The Pi checks directory identity through a held descriptor and anchors
+publication and expiration renames to it. Avoid manual moves and permission
+changes while a job is running. These safeguards protect against ordinary
+interference. The backup account owns the tree and can still deliberately
+alter its data, markers or directory entries.
+
+### Prepare, replace and recover the pair
+
+1. Obtain owner approval. Record the selected set's UTC backup time and the
+   services and timers to resume. Writes since that time will be lost.
+   Before any replacement, establish a writer hold that persists across
+   reboot. Persistently mask the writer units, including their activation
+   timers, where supported. For locally installed units that cannot be
+   masked, use a temporary persistent systemd drop in for each writer
+   service with `ConditionPathExists=!/etc/miles-restore-hold` in `[Unit]`,
+   create that hold file, and reload unit definitions. Record exactly
+   what was changed. Disable any other automatic writer outside systemd.
+   Then stop the
+   backup, watchdog, deployment, sessions, health, Hevy and Evallo timers and
+   their corresponding active service units, where present. Stop the server
+   and voice services so incoming requests and audio cannot write. A stopped
+   timer does not stop an active oneshot. Check the unit states and pending
+   systemd jobs, and confirm that there are no manual database writers,
+   migrations or other scheduled jobs still running or able to start. Keep
+   writers stopped until a complete pair is verified.
+2. As the database owner, use a trusted backend checkout and a new checkpoint
+   directory under an existing private, durable parent outside Git and cloud
+   sync. With `DATA` the target data directory, `SET` the verified set and
+   `CHECKPOINT` the new private path, run:
+
+   ```sh
+   python3 scripts/nightly_restore.py --writers-stopped "$DATA" "$CHECKPOINT" --prepare "$SET"
+   ```
+
+   Wait for the verified checkpoint before changing either live file. It
+   contains both the selected database and roles and the complete rollback
+   database and roles. The SQLite backup API includes committed WAL changes
+   in the rollback image. The checkpoint records hashes and sizes and syncs
+   both pairs before publishing. For a rebuilt Pi, transfer the verified Mac
+   set through the approved private route first. An empty target records an
+   empty rollback state. A partially populated starting pair requires
+   separate recovery before proceeding.
+3. With the same writers still stopped, run:
+
+   ```sh
+   python3 scripts/nightly_restore.py --writers-stopped "$DATA" "$CHECKPOINT" --apply selected
+   ```
+
+   The helper checks the checkpoint, removes stale SQLite sidecars once a
+   rollback image is safe, and replaces the database and roles using
+   separate durable renames. If interrupted between them, leave every writer
+   stopped, keep the checkpoint and rerun the same command to finish the
+   selected pair. To restore the original pair instead, repeat the command
+   with `--apply rollback`. Both paths replay the complete pair from its
+   checkpoint and verify the final hashes and permissions. Never start
+   services with a mixed or unverified pair. After a crash, verify that no
+   scheduled writer has restarted before replaying either path.
+4. After a verified pair, lift only the restore holds and resume on owner
+   approval. On restart, immediately push the Mac
+   Evallo session set under the
+   [permanent Evallo rule](ROADMAP.md#evallo-rules-permanent). Check `/status`,
+   one authenticated request and calendar roles before resuming other jobs.
+   If health checks fail, repeat the full quiescence procedure before applying
+   the rollback pair. Keep the checkpoint private until recovery is accepted.

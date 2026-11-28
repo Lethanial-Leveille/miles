@@ -1,0 +1,10 @@
+[Unit]
+Description=Create a verified M.I.L.E.S. backup overnight
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

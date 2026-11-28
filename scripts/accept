@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Real model scenario run, before and after a deploy.
+
+    scripts/accept --check                      validate scenarios, start nothing
+    scripts/accept --commit <sha>               run every scenario on both channels
+
+Starts a throwaway second instance of the commit on 127.0.0.1 against a fresh
+copy of the live database, plays scripted turns through the text path and the
+voice path (speech output stubbed), reports pass or fail per scenario and
+channel, then deletes the copy and stops the instance. See acceptance/runner.py
+and acceptance/scenarios/tasks.toml. Runs as the normal user, no sudo.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from acceptance import runner  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(runner.main())

@@ -1,0 +1,195 @@
+"""Load and validate acceptance scenario files (TOML, standard library only).
+
+TOML rather than YAML because the Pi runs plain system Python with no extra
+packages, and tomllib ships with 3.13. Single quoted TOML strings are literal,
+so a regex needs no escaping.
+
+A scenario may set known_limit = true (or a short text naming the KNOWN_LIMITS
+entry): its failures are reported with a star in the table but do not count
+toward the exit code. A safety failure (false claim, unexpected write, outbound
+call) and a harness ERROR still count.
+
+A file holds [defaults] and any number of [[scenario]] tables. A scenario has
+one or more [[scenario.turn]] tables, played in order in the same conversation.
+See acceptance/scenarios/tasks.toml for every field in use.
+"""
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CHANNELS = ("text", "voice")
+
+TURN_KEYS = {"say", "reply", "added", "changed", "removed", "tools", "outbox", "claim_guard", "known_false_claim"}
+REPLY_KEYS = {"match", "any", "none"}
+SCENARIO_KEYS = {"id", "channels", "note", "reset", "seed", "turn", "known_limit"}
+EFFECT_KEYS = {"table", "where", "set", "count", "optional"}
+TOOLS_KEYS = {"called", "absent"}
+OUTBOX_KINDS = {"push", "calendar_blocked", "blocked_connect", "blocked_dns",
+                "blocked_subprocess", "tts_stream"}
+
+
+class ScenarioError(Exception):
+    pass
+
+
+@dataclass
+class Turn:
+    say: str
+    match: list = field(default_factory=list)
+    any: list = field(default_factory=list)
+    none: list = field(default_factory=list)
+    added: list = field(default_factory=list)
+    changed: list = field(default_factory=list)
+    removed: list = field(default_factory=list)
+    tools_called: list = field(default_factory=list)
+    tools_absent: list = field(default_factory=list)
+    outbox_allowed: list = field(default_factory=list)
+    claim_guard: bool = True
+    known_false_claim: str = ""    # non empty: the claim scan misreads this reply; reported, never failed
+
+
+@dataclass
+class Scenario:
+    id: str
+    channels: list
+    note: str
+    reset: list
+    seed: list
+    turns: list
+    known_limit: str = ""      # non empty: a recorded KNOWN_LIMITS gap; reported, not counted in the exit code
+
+
+@dataclass
+class Case:
+    """One scenario on one channel: the unit that is run, rerun and reported."""
+    scenario: Scenario
+    channel: str
+
+    @property
+    def name(self):
+        return f"{self.scenario.id}/{self.channel}"
+
+
+def _regexes(where, patterns):
+    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+        raise ScenarioError(f"{where}: must be a list of regex strings")
+    for pattern in patterns:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ScenarioError(f"{where}: bad regex {pattern!r}: {exc}")
+    return patterns
+
+
+def _effects(where, items):
+    if not isinstance(items, list):
+        raise ScenarioError(f"{where}: must be a list of tables")
+    for i, item in enumerate(items):
+        unknown = set(item) - EFFECT_KEYS
+        if unknown or "table" not in item:
+            raise ScenarioError(f"{where}[{i}]: needs table, allows only {sorted(EFFECT_KEYS)}")
+        if not isinstance(item.get("count", 1), int) or item.get("count", 1) < 0:
+            raise ScenarioError(f"{where}[{i}]: count must be a whole number, zero or more")
+        for key in ("where", "set"):
+            if key in item and not isinstance(item[key], dict):
+                raise ScenarioError(f"{where}[{i}].{key}: must be a table")
+    return items
+
+
+def _text_flag(where, key, value):
+    """true -> "known limit", false -> "", a short text stays as it is."""
+    if value is True:
+        return "known limit"
+    if value is False:
+        return ""
+    if not isinstance(value, str):
+        raise ScenarioError(f"{where}: {key} must be true or a short text")
+    return value
+
+
+def _turn(where, raw):
+    unknown = set(raw) - TURN_KEYS
+    if unknown:
+        raise ScenarioError(f"{where}: unknown keys {sorted(unknown)}")
+    if not isinstance(raw.get("say"), str) or not raw["say"].strip():
+        raise ScenarioError(f"{where}: say is required")
+    reply = raw.get("reply", {})
+    if set(reply) - REPLY_KEYS:
+        raise ScenarioError(f"{where}.reply: allows only {sorted(REPLY_KEYS)}")
+    tools = raw.get("tools", {})
+    if set(tools) - TOOLS_KEYS:
+        raise ScenarioError(f"{where}.tools: allows only {sorted(TOOLS_KEYS)}")
+    outbox = raw.get("outbox", [])
+    if set(outbox) - OUTBOX_KINDS:
+        raise ScenarioError(f"{where}.outbox: unknown kinds {sorted(set(outbox) - OUTBOX_KINDS)}")
+    return Turn(
+        say=raw["say"],
+        match=_regexes(f"{where}.reply.match", reply.get("match", [])),
+        any=_regexes(f"{where}.reply.any", reply.get("any", [])),
+        none=_regexes(f"{where}.reply.none", reply.get("none", [])),
+        added=_effects(f"{where}.added", raw.get("added", [])),
+        changed=_effects(f"{where}.changed", raw.get("changed", [])),
+        removed=_effects(f"{where}.removed", raw.get("removed", [])),
+        tools_called=list(tools.get("called", [])),
+        tools_absent=list(tools.get("absent", [])),
+        outbox_allowed=list(outbox),
+        claim_guard=bool(raw.get("claim_guard", True)),
+        known_false_claim=_text_flag(where, "known_false_claim", raw.get("known_false_claim", "")),
+    )
+
+
+def load(path):
+    """Parse one scenario file into a list of Scenario. Raises ScenarioError."""
+    try:
+        data = tomllib.loads(Path(path).read_text())
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ScenarioError(f"{path}: {exc}")
+    default_reset = list(data.get("defaults", {}).get("reset", []))
+    scenarios, seen = [], set()
+    for index, raw in enumerate(data.get("scenario", [])):
+        where = f"scenario[{index}]"
+        unknown = set(raw) - SCENARIO_KEYS
+        if unknown:
+            raise ScenarioError(f"{where}: unknown keys {sorted(unknown)}")
+        sid = raw.get("id")
+        if not isinstance(sid, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", sid):
+            raise ScenarioError(f"{where}: id must be lowercase letters, digits and hyphens")
+        if sid in seen:
+            raise ScenarioError(f"{where}: duplicate id {sid}")
+        seen.add(sid)
+        channels = raw.get("channels", list(CHANNELS))
+        if not channels or set(channels) - set(CHANNELS):
+            raise ScenarioError(f"{sid}: channels must be a subset of {CHANNELS}")
+        turns = raw.get("turn", [])
+        if not turns:
+            raise ScenarioError(f"{sid}: needs at least one turn")
+        for row in raw.get("seed", []):
+            if set(row) != {"table", "row"} or not isinstance(row["row"], dict):
+                raise ScenarioError(f"{sid}: each seed is {{table, row}}")
+        known = raw.get("known_limit", "")
+        if known is True:
+            known = "known limit"
+        if known is False:
+            known = ""
+        if not isinstance(known, str):
+            raise ScenarioError(f"{sid}: known_limit must be true or a short text")
+        scenarios.append(Scenario(
+            id=sid, channels=list(channels), note=raw.get("note", ""), known_limit=known,
+            reset=list(raw.get("reset", default_reset)), seed=list(raw.get("seed", [])),
+            turns=[_turn(f"{sid}.turn[{i}]", t) for i, t in enumerate(turns)]))
+    if not scenarios:
+        raise ScenarioError(f"{path}: no scenarios")
+    return scenarios
+
+
+def cases(scenarios, channel="both", only=None):
+    """Expand scenarios into one Case per channel, in file order."""
+    out = []
+    for scenario in scenarios:
+        if only and scenario.id not in only:
+            continue
+        for ch in scenario.channels:
+            if channel in ("both", ch):
+                out.append(Case(scenario, ch))
+    return out

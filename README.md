@@ -295,6 +295,8 @@ From the per turn `timing_log`. Every stage and its history is in [docs/LATENCY.
 
 ## Project Status
 
+Nightly backup tooling is pending review and rollout. See the [private backup and restore runbook](docs/INFRASTRUCTURE.md#restore-from-a-nightly-backup).
+
 | Version | Feature | Status |
 |---------|---------|--------|
 | v0.1 | Wake word and speech to text | Complete |

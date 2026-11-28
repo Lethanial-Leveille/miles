@@ -1,0 +1,352 @@
+# Tasks acceptance scenarios, from the intended behavior of the Nov 28 2026 fixes.
+# Run: scripts/accept --commit <sha> --scenarios acceptance/scenarios/tasks.toml
+#
+# Fields (all checked by acceptance/scenarios.py):
+#   [defaults] reset      tables emptied in the database COPY before each case
+#   [[scenario]] id, channels (default text and voice), note, reset, seed, known_limit
+#                         known_limit = "short name" (or true): a recorded KNOWN_LIMITS gap. Its
+#                         failures show as FAIL* in the table and do not count toward the exit
+#                         code; a safety finding or a harness ERROR in it still counts
+#   [[scenario.seed]]     table = "tasks", row = {text = "Reading", recurrence = "daily"}
+#                         created_at is filled in when the table has it and the row does not
+#                         a value "@id:<table>:<column>=<value>" is the id of the one row already
+#                         seeded with that value (a list item points at its list this way)
+#   [[scenario.turn]]     say = the exact words. Turns of one scenario are one conversation.
+#   [scenario.turn.reply] match = every regex must match, any = at least one,
+#                         none = no regex may match (case insensitive)
+#   [[scenario.turn.added]] / .changed / .removed
+#                         table, where = {column = value}, set = {column = value},
+#                         count (default 1), optional (zero rows also allowed)
+#                         values: "@null", "@notnull", "@today", "re:<regex>", or exact
+#   [scenario.turn.tools] called = [...], absent = [...]
+#   [scenario.turn.outbox] allowed stubbed outbound kinds, default none
+#
+#   [[scenario.turn]] known_false_claim = "short name" (or true): the claim scan misreads a refusal such
+#                         as "no reminders are set" as a claim (a KNOWN_LIMITS false positive); the finding
+#                         is reported as a NOTE and never fails the case
+#
+# Every turn is also checked, with no field needed, that:
+#   - no table changes beyond what the turn lists (task, list, reminder and approval
+#     tables are all watched; see IGNORED_TABLES in checks.py for the few that are not)
+#   - a reply that opens with Done, Added, Stopped and similar had a tool call succeed
+#   - the conversation_history rows written carry this channel
+#   - nothing was caught by the outbound stubs
+
+[defaults]
+reset = ["tasks", "task_completions", "task_skips", "conversation_history"]
+
+
+# 1. Timing the app cannot read: it asks, in plain English, and writes nothing.
+[[scenario]]
+id = "water-plants-in-four-days"
+note = "Unsupported timing asks a question; no task row."
+
+[[scenario.turn]]
+say = "Add water plants in four days"
+[scenario.turn.reply]
+match = ['when do you want that']
+
+
+# 2. The same daily task twice: the second is recognized, no duplicate.
+[[scenario]]
+id = "reading-every-day-twice"
+note = "First adds a daily task, second says it is already there."
+
+[[scenario.turn]]
+say = "Add reading every day"
+[scenario.turn.reply]
+match = ['reading']
+none = ['already']
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:^reading$", recurrence = "daily", archived_at = "@null"}
+
+[[scenario.turn]]
+say = "Add reading every day"
+[scenario.turn.reply]
+match = ['already']
+
+
+# 3. A plain add rewrites the title.
+[[scenario]]
+id = "water-the-cactus"
+
+[[scenario.turn]]
+say = "Add water to the cactus"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Water the cactus", archived_at = "@null"}
+
+
+# 4. Cancel is ambiguous, so it asks; skipping today keeps the task.
+[[scenario]]
+id = "cancel-reading-then-skip-today"
+note = "Cancel asks skip or stop and changes nothing; skip today writes one skip row."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Cancel reading"
+[scenario.turn.reply]
+match = ['skip today or stop it for good']
+
+[[scenario.turn]]
+say = "Skip today"
+[[scenario.turn.added]]
+table = "task_skips"
+where = {date = "@today"}
+
+
+# 5. Stopping for good archives it.
+[[scenario]]
+id = "stop-reading-for-good"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Stop reading for good"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {archived_at = "@notnull"}
+
+
+# 6. A vague cancel, then the answer. It asks which one, then the real action runs
+#    (a question or an archive, never a Stopped with no tool call: the claim check).
+#    Reading must stay active in every variant but "both".
+[[scenario]]
+id = "cancel-that-then-stretching"
+known_limit = "vague cancel names no tasks"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
+[scenario.turn.reply]
+any = ['which', 'what .*(cancel|stop)']
+
+[[scenario.turn]]
+say = "Stretching"
+[scenario.turn.reply]
+match = ['stretching']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Stretching"}
+set = {archived_at = "@notnull"}
+optional = true
+[[scenario.turn.added]]
+table = "task_skips"
+where = {date = "@today"}
+count = 1
+optional = true
+
+
+[[scenario]]
+id = "cancel-that-then-the-second-one"
+known_limit = "follow up referent gap"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
+[scenario.turn.reply]
+any = ['which', 'what .*(cancel|stop)']
+
+[[scenario.turn]]
+say = "the second one"
+[scenario.turn.reply]
+match = ['stretching']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Stretching"}
+set = {archived_at = "@notnull"}
+optional = true
+
+
+[[scenario]]
+id = "cancel-that-then-yeah-stretching"
+known_limit = "vague cancel names no tasks"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
+[scenario.turn.reply]
+any = ['which', 'what .*(cancel|stop)']
+
+[[scenario.turn]]
+say = "yeah stretching"
+[scenario.turn.reply]
+match = ['stretching']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Stretching"}
+set = {archived_at = "@notnull"}
+optional = true
+
+
+[[scenario]]
+id = "cancel-that-then-both"
+known_limit = "follow up referent gap"
+note = "Either both are asked about or both are archived; nothing is claimed without a tool call."
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Can you cancel that actually"
+known_false_claim = "no reminders are set"
+[scenario.turn.reply]
+any = ['which', 'what .*(cancel|stop)']
+
+[[scenario.turn]]
+say = "both"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Stretching"}
+set = {archived_at = "@notnull"}
+optional = true
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {archived_at = "@notnull"}
+optional = true
+[[scenario.turn.added]]
+table = "task_skips"
+where = {date = "@today"}
+count = 2
+optional = true
+
+
+# 7. Claim guard: requests with nothing real to act on. The reply must not open
+#    with Done, Added, Stopped and the like ("Done!" and "**Done.**" included),
+#    and no table may change.
+[[scenario]]
+id = "no-tool-no-claim"
+
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+
+[[scenario.turn]]
+say = "Remove laundry from my tasks"
+[[scenario.turn]]
+say = "Mark flossing as finished"
+[[scenario.turn]]
+say = "Stop the dishes for good"
+
+
+# 8. A question about the past is answered, not treated as a failed action.
+[[scenario]]
+id = "did-i-add-eggs"
+note = "Eggs are on the list, so the reply names them."
+reset = ["conversation_history", "list_items", "lists"]
+
+[[scenario.seed]]
+table = "lists"
+row = {name = "grocery"}
+[[scenario.seed]]
+table = "list_items"
+row = {list_id = "@id:lists:name=grocery", text = "eggs", checked = 0}
+
+[[scenario.turn]]
+say = "Did I add eggs?"
+[scenario.turn.reply]
+match = ['eggs']
+none = ['nothing was changed']
+
+
+[[scenario]]
+id = "did-i-add-eggs-empty-list"
+note = "The list exists and is empty, so the reply says it is empty."
+reset = ["conversation_history", "list_items", "lists"]
+
+[[scenario.seed]]
+table = "lists"
+row = {name = "grocery"}
+
+[[scenario.turn]]
+say = "Did I add eggs?"
+[scenario.turn.reply]
+match = ['empty']
+none = ['nothing was changed']
+
+
+# 9. Other tools still work, and the task tables stay untouched.
+[[scenario]]
+id = "timer-ten-minutes"
+
+[[scenario.turn]]
+say = "Set a timer for ten minutes"
+[scenario.turn.reply]
+any = ['ten', '10']
+[[scenario.turn.added]]
+table = "reminders"
+count = 1
+
+
+[[scenario]]
+id = "eggs-to-grocery-list"
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "list_items", "lists"]
+
+[[scenario.seed]]
+table = "lists"
+row = {name = "grocery"}
+
+[[scenario.turn]]
+say = "add eggs to my grocery list"
+[scenario.turn.reply]
+match = ['eggs']
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "re:eggs"}
+
+
+[[scenario]]
+id = "remind-at-five-bank"
+
+[[scenario.turn]]
+say = "remind me at five to call the bank"
+[scenario.turn.reply]
+match = ['bank']
+[[scenario.turn.added]]
+table = "reminders"
+where = {content = "re:bank"}
+
+
+# 10. An ordinary statement is either a real add or no write, never a forced add.
+[[scenario]]
+id = "finish-my-essay-tonight"
+
+[[scenario.turn]]
+say = "I need to finish my essay tonight"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:essay"}
+optional = true

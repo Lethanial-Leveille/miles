@@ -299,3 +299,182 @@ def test_no_recovery_command_tells_him_to_copy_a_login_anywhere():
     for service, (_, command) in W.SERVICES.items():
         for word in ("scp", "rsync", "sftp", "evallo_state.json", "token", "cookie"):
             assert word not in command.lower(), (service, word)
+
+
+def test_backup_failure_is_sanitized_deduplicated_and_resolved(db, pushes):
+    W.job_report("backup", DAY, False, "/private/example/test-only", now=t(4))
+    W.job_report("backup", DAY, False, "low disk space", now=t(5))
+    assert len(pushes) == 1
+    assert "backup operation failed" in pushes[0][1]
+    assert "/private/" not in pushes[0][1]
+    assert pushes[0][2]["category"] is None
+    W.job_report("backup", DAY, True, "20261124-030000 verified", now=t(6))
+    assert W.open_alerts() == []
+
+
+def test_backup_staleness_and_recovery(db, pushes, monkeypatch):
+    from pathlib import Path
+    from datetime import timezone
+
+    sets = []
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _, **kw: sets[0] if sets else None)
+    start = t(4)
+    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent, now=start)
+    W.job_report("backup", DAY, True, "verified", now=start)
+    W.job_report("backup_pull", DAY, True, "verified", now=start)
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=start + timedelta(hours=8))
+    W.check(now=start + timedelta(hours=36))
+    later = start + timedelta(hours=72)
+    W.check(now=later)
+    W.check(now=later + timedelta(minutes=5))
+    assert sum("36 hours" in body for _, body, _ in pushes) == 1
+    assert sum("Mac pull is stale (72 hours)" in body for _, body, _ in pushes) == 1
+    sets.append((later.astimezone(timezone.utc), None))
+    W.job_report("backup_pull", later.date().isoformat(), True, "verified", now=later)
+    W.check(now=later + timedelta(minutes=10))
+    assert not {"backup_stale", "backup_pull_stale"} & {a["job"] for a in W.open_alerts()}
+
+
+def test_only_mac_backup_job_is_accepted_with_agent_authorization(client, pushes):
+    agent = auth.create_token("test-agent", scope=auth.AGENT_SCOPE)
+    payload = {"job": "backup_pull", "day": DAY, "ok": False, "detail": "transfer failed"}
+    assert client.post("/agent/jobs/report", json=payload).status_code in (401, 403)
+    assert client.post("/agent/jobs/report", headers=_h(agent), json=payload).status_code == 200
+    assert client.post("/agent/jobs/report", headers=_h(agent),
+                       json={**payload, "job": "backup"}).status_code == 422
+    assert len(pushes) == 1
+
+
+def test_enabled_backup_detects_missing_first_reports_and_recovers(db, pushes, monkeypatch):
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+    W.check(now=started + timedelta(hours=35))
+    assert not any("backup" in a["job"] for a in W.open_alerts())
+    W.check(now=started + timedelta(hours=36))
+    later = started + timedelta(hours=72)
+    W.check(now=later)
+    W.check(now=later + timedelta(minutes=5))
+    assert sum("verified Pi backup is stale (36 hours)" in body for _, body, _ in pushes) == 1
+    assert sum("Mac pull is stale (72 hours)" in body for _, body, _ in pushes) == 1
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", lambda _, **kw: (later, None))
+    W.job_report("backup_pull", later.date().isoformat(), True, "verified", now=later)
+    W.check(now=later + timedelta(minutes=10))
+    assert not any("backup" in a["job"] for a in W.open_alerts())
+
+
+def test_backup_clears_prior_days_without_redelivering_daily_push(db, pushes):
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(4))
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(5))
+    W.job_report("backup_pull", "2026-11-25", True, "verified", now=t(4, day=25))
+    assert not W.open_alerts()
+    W.job_report("backup_pull", DAY, False, "transfer failed", now=t(5))
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("damage", ["missing marker", "damaged marker", "missing tree", "both markers"])
+def test_installed_monitor_reports_missing_or_damaged_rollout_state(db, pushes, monkeypatch, damage):
+    import shutil
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+    root = W.nightly_backup.pi_root(data)
+    marker = root / W.nightly_backup.MONITORING
+    if damage == "missing tree":
+        shutil.rmtree(root)
+    elif damage == "damaged marker":
+        marker.write_text("synthetic damage")
+    else:
+        marker.unlink()
+        if damage == "both markers":
+            (data / W.nightly_backup.ROLLOUT).unlink()
+    monkeypatch.setenv("MILES_BACKUP_MONITORING", "1")
+    now = started + timedelta(days=10)
+    W.check(now=now)
+    W.check(now=now + timedelta(minutes=5))
+    assert sum("monitoring configuration is missing or invalid" in body for _, body, _ in pushes) == 1
+
+
+def test_live_database_writes_continue_during_freshness_scan_and_win_over_stale_result(db, pushes, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    started = t(4)
+    W.nightly_backup.enable_monitoring(Path(db.DB_PATH).parent, now=started)
+    now = started + timedelta(days=5)
+    day = now.date().isoformat()
+
+    def slow_scan(*args, **kwargs):
+        with closing(sqlite3.connect(db.DB_PATH, timeout=0)) as independent:
+            independent.execute("INSERT INTO agent_heartbeats (source, at) VALUES (?, ?)",
+                                ("synthetic", now.isoformat()))
+            independent.commit()
+        W.job_report("backup", day, True, "verified", now=now)
+        W.job_report("backup_pull", day, True, "verified", now=now)
+        return None
+
+    monkeypatch.setattr(W.nightly_backup, "newest_verified", slow_scan)
+    W.check(now=now)
+    with closing(sqlite3.connect(db.DB_PATH)) as independent:
+        assert independent.execute("SELECT count(*) FROM agent_heartbeats").fetchone() == (1,)
+    assert not any(a["job"] in W.STALE_BACKUPS for a in W.open_alerts())
+
+
+def test_future_dated_pull_does_not_mask_staleness(db, pushes, monkeypatch):
+    """A backup_pull receipt timestamped in the future must not hide a stale alert."""
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+
+    # Advance the clock 80 hours past activation (well past the 72-hour limit).
+    later = started + timedelta(hours=80)
+
+    # Insert a backup_pull success with reported_at 48 hours AFTER the check time (future).
+    future_report = later + timedelta(hours=48)
+    W.job_report("backup_pull", future_report.date().isoformat(), True, "verified",
+                 now=future_report)
+
+    # At check time 80 hours after activation, the future-dated receipt must NOT mask staleness.
+    W.check(now=later)
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert "backup_pull_stale" in open_jobs, (
+        "A future-dated pull receipt must not mask the staleness alert"
+    )
+
+
+def test_disk_low_alert(db, pushes, monkeypatch):
+    from pathlib import Path
+
+    data = Path(db.DB_PATH).parent
+    started = t(4)
+    W.nightly_backup.enable_monitoring(data, now=started)
+    monkeypatch.setattr(W.nightly_backup, "PRUNING_ENABLED", False)
+
+    # Mock disk_free to return below threshold.
+    low = W.nightly_backup.DISK_LOW_BYTES - 1
+    monkeypatch.setattr(W.nightly_backup, "disk_free", lambda root: low)
+
+    W.check(now=started + timedelta(hours=1))
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert W._DISK_JOB in open_jobs, "disk-low alert should be created when free < DISK_LOW_BYTES"
+    disk_push = [body for _, body, _ in pushes if "GiB free" in body]
+    assert disk_push, "disk-low push should include GiB free in body"
+    assert pushes[-1][2]["category"] is None, "disk-low alert uses safe=True (backup alert)"
+
+    # Mock disk_free to return above threshold; check clears the alert.
+    high = W.nightly_backup.DISK_LOW_BYTES + 1
+    monkeypatch.setattr(W.nightly_backup, "disk_free", lambda root: high)
+
+    W.check(now=started + timedelta(hours=2))
+
+    open_jobs = {a["job"] for a in W.open_alerts()}
+    assert W._DISK_JOB not in open_jobs, "disk-low alert should be resolved when free >= DISK_LOW_BYTES"
