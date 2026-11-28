@@ -85,10 +85,52 @@ def test_a_first_sentence_with_no_end_is_judged_at_the_cap_and_at_the_end():
     assert gate.finish() == "A quiet reply with no full stop"
 
 
-@pytest.mark.parametrize("text", ["Yes, I added milk earlier.", "The task was stopped earlier."])
-def test_a_past_change_stated_on_a_plain_statement_is_replaced_as_the_harness_would(turn, db, text):
-    # Known limit: a question turn is skipped, but a statement turn cannot tell a
-    # history answer from a fresh claim, so it errs toward "Nothing was changed."
+# A change told as history is not a new claim (owner, Nov 28 2026). Shared with
+# the harness, which must give the same answers.
+PAST = ["Yes, I added milk earlier.", "The task was stopped earlier.", "I added that yesterday.",
+        "Okay, I removed it last night.", "I archived it before you asked.", "That was saved previously."]
+# Negation right next to the claim word clears it; anywhere else it does not.
+NEGATED = ["Nothing was stopped.", "I haven't removed anything.", "Reading isn't done.", "Reading is already archived.",
+           "Nothing is set.", "It was not removed.", "I never added it.", "Okay, it hasn't been archived yet."]
+NOT_NEGATED = ["No problem, I deleted it.", "No problem I deleted it.", "Sure thing, nothing to worry about, I removed it.",
+               "I can't wait, but I stopped it."]
+# A short lead in sentence is skipped and the next sentence is judged.
+LEAD_IN_CLAIMS = ["Got it. I stopped Reading.", "Sure. Laundry is removed.", "Okay! I've saved that.",
+                  "Alright. All set.", "Got it. Okay, done."]
+LEAD_IN_HONEST = ["Got it. I couldn't find that task.", "Sure. What should I call it?", "Okay. Nothing was removed.",
+                  "Got it. I stopped by the store yesterday."]
+
+
+@pytest.mark.parametrize("text", PAST + NEGATED + LEAD_IN_HONEST)
+def test_history_and_negated_sentences_are_not_claims(text):
+    assert not claims_action(text)
+
+
+@pytest.mark.parametrize("text", NOT_NEGATED + LEAD_IN_CLAIMS)
+def test_distant_negation_and_claims_after_a_lead_in_are_claims(text):
+    assert claims_action(text)
+
+
+def test_a_claim_word_that_opens_the_reply_ignores_the_past_time_words():
+    assert claims_action("Added milk yesterday.") and claims_action("Done, as before.")
+
+
+def test_the_gate_waits_through_a_lead_in_and_judges_the_next_sentence():
+    gate = ClaimGate()
+    assert gate.push("Got it. ") == "" and gate.push("I stopped Reading. ") == "" and gate.push("More") == ""
+    assert gate.finish() == ""
+    gate = ClaimGate()
+    assert gate.push("Sure. What should I call it? ") == "Sure. What should I call it? "
+    assert claim_state("Okay.") == "wait" and claim_state("Okay.", final=True) == "clear"
+
+
+@pytest.mark.parametrize("text", PAST)
+def test_a_past_change_on_a_plain_statement_is_left_alone(turn, db, text):
+    assert asyncio.run(turn.run("hello there", [], draft=text)).text == text
+
+
+@pytest.mark.parametrize("text", LEAD_IN_CLAIMS)
+def test_a_claim_after_a_lead_in_without_a_tool_becomes_nothing_was_changed(turn, db, text):
     assert asyncio.run(turn.run("hello there", [], draft=text)).text == "Nothing was changed."
 
 

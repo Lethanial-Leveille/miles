@@ -484,7 +484,7 @@ def test_a_read_question_never_gets_the_nothing_was_changed_line(turn, db, said,
     assert not COVERED & {schema["name"] for schema in turn.offered[0]}
 
 
-@pytest.mark.parametrize("draft", ["Reading is done.", "I added that yesterday."])
+@pytest.mark.parametrize("draft", ["Reading is done."])
 def test_a_claim_in_the_first_sentence_on_a_no_change_turn_is_replaced(turn, db, draft):
     # Since the first sentence scan (matching the acceptance harness), a claim
     # word anywhere in the first sentence counts, even one that reads as history.
@@ -501,7 +501,7 @@ def test_a_read_question_gets_the_ordinary_answer_when_the_model_says_no_change(
     assert not COVERED & {schema["name"] for schema in turn.offered[0]}
 
 
-@pytest.mark.parametrize("draft", ["Reading is off your list."])
+@pytest.mark.parametrize("draft", ["Reading is off your list.", "I added that yesterday."])
 def test_passive_success_wording_on_a_no_change_turn_is_not_an_unresolved_action(turn, db, draft):
     task = db.add_task("reading", "daily")
     result = asyncio.run(turn.run("take reading off my task list", [], draft=draft, intent=Intent("no_change")))
