@@ -78,6 +78,7 @@ The owner's own test list contains only subjective or hardware checks: how the v
 - **During the work:** the scenarios of the touched feature (`scripts/accept --commit <sha> --scenarios acceptance/scenarios/<feature>.toml`). Add a scenario to that feature's file with every fix that changes what Nova says or does.
 - **Before a deploy:** the touched feature's file plus `core.toml` (repeat `--scenarios`), on the new code. Before a **Large** deploy: the full suite, every file in `acceptance/scenarios/` (`scripts/accept --commit <sha>` with no `--scenarios`).
 - **After a deploy:** only the smoke set, `scripts/accept --commit <sha> --smoke` (about five minutes, a dozen cases), compared with the same scenarios from the run before. **If the deploy carried a migration,** run the same selection as before the deploy instead.
+- **A run on old code for comparison (a baseline):** use `--baseline`, so only the new or changed scenarios run. Known limit scenarios are skipped unless `--include-known-limits` is given, and every run stops at `--max-cost` (default one dollar).
 - A scenario enters `core.toml` only when it guards something every deploy must keep and has passed every run for a week. A recorded gap (`known_limit`) never goes in it.
 
 ## Deploys and roles

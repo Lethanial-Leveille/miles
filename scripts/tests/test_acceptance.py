@@ -1418,3 +1418,44 @@ class Cost(unittest.TestCase):
         for bad in ("0", "-1", "abc", "nan"):
             with self.subTest(bad), self.assertRaises(SystemExit):
                 runner.parse(["--check", "--max-cost", bad])
+
+
+class FinalDrain(unittest.TestCase):
+    def test_usage_is_drained_once_more_after_a_turn_that_timed_out(self):
+        import sqlite3 as sq
+        from types import SimpleNamespace
+        d = Path(tempfile.mkdtemp())
+        pristine = d / "pristine.db"
+        sq.connect(pristine).close()
+        drains = []
+
+        class FakeInstance:
+            def __init__(self, *a):
+                self.token_path = d / "t.token"
+
+            def drain(self, timeout=30):
+                drains.append(timeout)
+                return [], []
+
+            def read_tools(self):
+                return set()
+
+            def text_turn(self, *a):
+                raise TimeoutError("slow")
+
+        ws = SimpleNamespace(dir=d, notes=set(), process=SimpleNamespace(poll=lambda: None),
+                             stop_instance=lambda: drains.append("stopped"))
+        scenario = scenarios.Scenario("s", ["text"], "", [], [], [scenarios.Turn(say="hi")])
+        saved = (runner.Instance, checks.snapshot, checks.check_schema)
+        runner.Instance = FakeInstance
+        checks.snapshot = lambda path: SimpleNamespace(skipped=[])
+        checks.check_schema = lambda snap: []
+        try:
+            problems, _, played = runner.play_case(scenarios.Case(scenario, "text"), ws, pristine, "live", "key")
+        finally:
+            runner.Instance, checks.snapshot, checks.check_schema = saved
+        self.assertEqual(played, 0)
+        self.assertTrue(problems)
+        # the setup drain, then the final one, and only then the stop
+        self.assertEqual(len(drains), 3)
+        self.assertEqual(drains[1:], [5, "stopped"])

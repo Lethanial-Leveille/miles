@@ -418,9 +418,9 @@ class Instance:
     def read_tools(self):
         return set(_http("GET", f"{self.base}/_accept/read_tools", self.auth, timeout=10)["read"])
 
-    def drain(self):
+    def drain(self, timeout=30):
         """Outbox entries, spoken text and Claude usage since the last drain."""
-        out = _http("POST", f"{self.base}/_accept/drain", self.auth, {})
+        out = _http("POST", f"{self.base}/_accept/drain", self.auth, {}, timeout)
         usage = dict(out["usage"])
         for model, counts in usage.pop("models", {}).items():
             self.ws.models.setdefault(model, collections.Counter()).update(counts)
@@ -492,6 +492,15 @@ def play_case(case, ws, pristine, live_db, key_file):
                 problems.append((number, found))
                 break               # later turns depend on this one
     finally:
+        # A turn that timed out or broke was still billed, but only a drain after an
+        # answered turn counts usage. Take one last drain before the instance is
+        # stopped so the cost and the spending cap see those calls. Only usage is
+        # kept; cleanup must never fail because of it.
+        if instance is not None and ws.process is not None and ws.process.poll() is None:
+            try:
+                instance.drain(timeout=5)
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError, KeyError):
+                pass
         ws.stop_instance()
         if instance is not None:
             instance.token_path.unlink(missing_ok=True)
