@@ -5,7 +5,7 @@ For every case (a scenario on one channel) it:
   127.0.0.1 on a free port, resets and seeds the copy, plays the turns, checks
   the reply and the database effects, then stops the instance and deletes the
   copy. A failed case reruns once on a fresh instance: pass on rerun is FLAKY,
-  fail twice is FAIL.
+  fail twice is FAIL. A known limit case is never rerun: one attempt, final.
 
 The live database is only ever opened read only, to take the one backup copy at
 the start. The live services and the live checkout are never touched.
@@ -14,6 +14,17 @@ Each case prints one line as soon as it finishes, and --report-file keeps the
 report so far up to date. A crash inside one case is an ERROR for that case
 and the run goes on. The first case is the canary: if it, or two cases, make
 the same unexpected outbound call, the run stops early.
+
+What it spends on the model is kept down three ways:
+  --baseline          the --commit is old code, a baseline before a change: run
+                      only the scenarios that are new or changed compared with
+                      the scenario files as they were at that commit. Nothing
+                      left means nothing runs, no model call, exit 0.
+  known limit cases   skipped unless --include-known-limits is given.
+  --max-cost DOLLARS  stop early (exit 2) once the run's cost at list prices
+                      passes it, default 1.00. Checked after each case, so a run
+                      can overshoot by at most one case. The report ends with
+                      the cost line.
 
 Exit codes: 0 all passed (flaky allowed), 1 a scenario failed, 2 harness or
 setup error, a case that crashed, or a run stopped early, 3 cleanup left
@@ -43,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
-from . import checks, scenarios
+from . import checks, cost, scenarios
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO = PACKAGE_DIR.parent
@@ -77,6 +88,7 @@ class Workspace:
         self.process = None
         self.port = None
         self.usage = collections.Counter()      # Claude usage, summed from API responses
+        self.models = {}                        # the same, per model id, for the cost
         self.notes = set()                      # (case, turn, text): known false positives, reported only
 
     def stop_instance(self):
@@ -409,7 +421,10 @@ class Instance:
     def drain(self):
         """Outbox entries, spoken text and Claude usage since the last drain."""
         out = _http("POST", f"{self.base}/_accept/drain", self.auth, {})
-        self.ws.usage.update(out["usage"])
+        usage = dict(out["usage"])
+        for model, counts in usage.pop("models", {}).items():
+            self.ws.models.setdefault(model, collections.Counter()).update(counts)
+        self.ws.usage.update(usage)
         return out["outbox"], out["spoken"]
 
 
@@ -499,7 +514,7 @@ def is_hard(problems):
 
 def run_case(case, ws, pristine, live_db, key_file):
     """Run, and on a plain failure run once more on a fresh instance and
-    database. A safety failure (false claim, unexpected write, outbound call)
+    database (not for a known limit case: one attempt). A safety failure (false claim, unexpected write, outbound call)
     is final at once: a pass on rerun would not make it safe."""
     started = time.monotonic()
     result = CaseResult(case)
@@ -507,6 +522,10 @@ def run_case(case, ws, pristine, live_db, key_file):
     result.turns += played
     if not problems:
         result.status = "PASS"
+    elif case.scenario.known_limit:
+        # A known limit is a recorded gap, so a second attempt would only spend
+        # model turns to confirm it. One attempt, and the failure is final.
+        result.status, result.problems, result.last_reply, result.rerun = "FAIL", problems, reply, False
     elif is_hard(problems):
         result.status, result.problems, result.last_reply, result.rerun = "FAIL", problems, reply, False
     else:
@@ -550,7 +569,7 @@ def outbound_signatures(result):
             if str(text).startswith("unexpected outbound")}
 
 
-def run_all(chosen, run_one, on_result=None):
+def run_all(chosen, run_one, on_result=None, cost_so_far=None, max_cost=None):
     """Run the cases in order. The first one is the canary: if it makes an
     unexpected outbound call the run stops at once, and so it does when any later
     case repeats an outbound call an earlier case already made. Such a call is a
@@ -558,7 +577,9 @@ def run_all(chosen, run_one, on_result=None):
     fail the same way and cost model turns. Returns (results, stop reason or "").
 
     `run_one(case)` returns a CaseResult; `on_result(result, results)` is called
-    after each one, for progress and the incremental report."""
+    after each one, for progress and the incremental report. `cost_so_far()`
+    returns the run's cost in dollars; with `max_cost` the run stops once it has
+    passed the cap."""
     results, seen = [], set()
     for number, case in enumerate(chosen):
         result = run_one(case)
@@ -572,6 +593,12 @@ def run_all(chosen, run_one, on_result=None):
         if repeated:
             return results, f"the same unexpected outbound call repeated: {sorted(repeated)[0]}"
         seen |= signatures
+        # Checked per case, not per turn, so a run can overshoot the cap by at
+        # most the one case that was running when it was passed.
+        if cost_so_far is not None and max_cost is not None:
+            spent = cost_so_far()
+            if spent > max_cost:
+                return results, f"spending cap: ${spent:.2f} passed the ${max_cost:.2f} limit (--max-cost)"
     return results, ""
 
 
@@ -610,7 +637,7 @@ def _cell(result):
 
 
 def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False,
-                  stopped="", planned=0, false_positives=()):
+                  stopped="", planned=0, false_positives=(), models=None, unchanged=(), known_skipped=()):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -631,6 +658,8 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
             continue
         if r.status != "FAIL":
             label = "failed once, passed on rerun"
+        elif not r.rerun and r.case.scenario.known_limit and not is_hard(r.problems):
+            label = "known limit, not rerun"
         elif not r.rerun:
             label = "not rerun: a false claim, an unexpected write or an outbound call is final"
         else:
@@ -651,6 +680,11 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
                            "reported, not counted)")
     if any(r.case.scenario.known_limit and r.status in ("FAIL", "FLAKY") for r in results):
         notes.append("* known limit: reported, not counted in the exit code")
+    if unchanged:
+        notes.append(f"skipped as unchanged since the baseline ({len(unchanged)}): " + ", ".join(unchanged))
+    if known_skipped:
+        notes.append(f"skipped as known limits ({len(known_skipped)}): " + ", ".join(known_skipped)
+                     + "  (--include-known-limits runs them)")
     if skipped:
         notes.append("not watched for stray writes (could not be snapshotted): " + ", ".join(skipped))
     if notes:
@@ -676,6 +710,7 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
             f"{usage['cache_creation_input_tokens']} cache write tokens")
     else:
         lines.append("  Claude usage: no API responses were counted")
+    lines.append(cost.line(models or {}))
     return "\n".join(lines)
 
 
@@ -691,6 +726,16 @@ def exit_code(results, stopped=""):
 
 # ── command line ──
 
+def _positive_dollars(text):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of dollars")
+    if not value > 0:           # also rejects nan
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return value
+
+
 def parse(argv):
     p = argparse.ArgumentParser(prog="scripts/accept", description=__doc__.split("\n\n")[0])
     p.add_argument("--commit", help="the commit to test (required unless --check)")
@@ -701,6 +746,13 @@ def parse(argv):
                    help="only acceptance/scenarios/core.toml, the short set run after a deploy")
     p.add_argument("--channel", choices=["text", "voice", "both"], default="both")
     p.add_argument("--only", help="comma separated scenario ids")
+    p.add_argument("--baseline", action="store_true",
+                   help="--commit is old code, a baseline before a change: run only the scenarios that are "
+                        "new or changed compared with the scenario files at that commit")
+    p.add_argument("--include-known-limits", action="store_true",
+                   help="also run the known limit scenarios, skipped by default (one attempt, never rerun)")
+    p.add_argument("--max-cost", type=_positive_dollars, default=1.00, metavar="DOLLARS",
+                   help="stop the run once its cost at list prices passes this (default 1.00)")
     p.add_argument("--repo", default=str(REPO), help="the repository holding --commit")
     p.add_argument("--live-db", default=os.path.expanduser("~/miles/data/miles.db"))
     p.add_argument("--env-file", default=os.path.expanduser("~/miles/.env"))
@@ -712,6 +764,12 @@ def parse(argv):
     p.add_argument("--check", action="store_true",
                    help="validate the scenario file and list the cases; starts nothing, calls no model")
     return p.parse_args(argv)
+
+
+def _cost_so_far(ws):
+    """After an interrupt or an error, what the cases that did run cost."""
+    if ws is not None and ws.models:
+        print(cost.line(ws.models).strip() + " (so far)", file=sys.stderr)
 
 
 def main(argv=None):
@@ -731,9 +789,38 @@ def main(argv=None):
     if not chosen:
         print("no cases match", file=sys.stderr)
         return 2
+    unchanged, baseline_sha = [], ""
+    if args.baseline:
+        if not args.commit:
+            print("--baseline needs --commit, the baseline commit", file=sys.stderr)
+            return 2
+        try:
+            baseline_sha = resolve_commit(args.repo, args.commit)
+            changed = scenarios.changed_ids(args.repo, baseline_sha, files)
+        except HarnessError as exc:
+            print(f"harness error: {exc}", file=sys.stderr)
+            return 2
+        unchanged = list(dict.fromkeys(c.scenario.id for c in chosen if c.scenario.id not in changed))
+        chosen = [c for c in chosen if c.scenario.id in changed]
+        if not chosen:
+            print(f"no scenario is new or changed since {baseline_sha[:12]}; nothing to run, no model called")
+            return 0
+    known_skipped = []
+    if not args.include_known_limits:
+        known_skipped = list(dict.fromkeys(c.scenario.id for c in chosen if c.scenario.known_limit))
+        chosen = [c for c in chosen if not c.scenario.known_limit]
+        if not chosen:
+            print("every chosen case is a known limit and was skipped; "
+                  "pass --include-known-limits to run them", file=sys.stderr)
+            return 2
     if args.check:
         for case in chosen:
             print(f"{case.name}  ({len(case.scenario.turns)} turn(s))")
+        if unchanged:
+            print(f"skipped as unchanged since the baseline ({len(unchanged)}): {', '.join(unchanged)}")
+        if known_skipped:
+            print(f"skipped as known limits ({len(known_skipped)}): {', '.join(known_skipped)}"
+                  "  (--include-known-limits runs them)")
         print(f"{len(chosen)} cases, scenario file ok")
         return 0
     if not args.commit:
@@ -757,7 +844,8 @@ def main(argv=None):
         def report(results, stopped=""):
             return format_report(results, sha, label, time.monotonic() - started,
                                  skipped=skipped, usage=dict(ws.usage), show_replies=args.show_replies,
-                                 stopped=stopped, planned=len(chosen), false_positives=ws.notes)
+                                 stopped=stopped, planned=len(chosen), false_positives=ws.notes,
+                                 models=ws.models, unchanged=unchanged, known_skipped=known_skipped)
 
         def on_result(result, results):
             print(progress_line(result), flush=True)
@@ -765,7 +853,8 @@ def main(argv=None):
                 write_report_file(args.report_file, report(results) + "\n(run in progress)")
 
         results, stopped = run_all(
-            chosen, lambda case: run_case_guarded(case, ws, pristine, args.live_db, key_file), on_result)
+            chosen, lambda case: run_case_guarded(case, ws, pristine, args.live_db, key_file), on_result,
+            cost_so_far=lambda: cost.total(ws.models)[0], max_cost=args.max_cost)
         final = report(results, stopped)
         if args.report_file:
             write_report_file(args.report_file, final)
@@ -773,14 +862,17 @@ def main(argv=None):
         code = exit_code(results, stopped)
     except HarnessError as exc:
         print(f"harness error: {exc}", file=sys.stderr)
+        _cost_so_far(ws)
         code = 2
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
+        _cost_so_far(ws)
         code = 2
     except Exception as exc:
         # Never exit 1 here: 1 means a scenario failed. The type only, not the
         # message, in case it carries a value.
         print(f"harness error: unexpected {type(exc).__name__}", file=sys.stderr)
+        _cost_so_far(ws)
         code = 2
     finally:
         if ws is not None:

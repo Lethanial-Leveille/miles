@@ -7,6 +7,13 @@
                                   --scenarios acceptance/scenarios/core.toml
                                                 the touched feature's file plus the core set
     scripts/accept --commit <sha> --smoke       the core set only, the short run after a deploy
+    scripts/accept --commit <old> --baseline    --commit is old code: run only the scenarios that
+                                                are new or changed since that commit
+    scripts/accept --commit <sha> --include-known-limits
+                                                also run the known limit scenarios (skipped by
+                                                default; one attempt each, never rerun)
+    scripts/accept --commit <sha> --max-cost 2  stop once the run costs more than $2 at list
+                                                prices (default 1.00); the report ends with the cost
 
 Starts a throwaway second instance of the commit on 127.0.0.1 against a fresh
 copy of the live database, plays scripted turns through the text path and the

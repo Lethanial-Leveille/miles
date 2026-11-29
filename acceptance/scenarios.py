@@ -262,3 +262,52 @@ def cases(scenarios, channel="both", only=None):
             if channel in ("both", ch):
                 out.append(Case(scenario, ch))
     return out
+
+
+# ── baseline runs: only what is new or changed ──
+
+def effective_definitions(texts):
+    """{scenario id: definition} from scenario file texts. The definition is the
+    scenario table laid over its file's [defaults], as parsed data, so a changed
+    default counts and a comment or whitespace edit does not. Plain tomllib, not
+    the validator: an old file may use fields the current code no longer allows.
+    A file that does not parse contributes nothing, so its scenarios read as new,
+    which only ever runs more."""
+    found = {}
+    for text in texts:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        defaults = data.get("defaults", {})
+        for raw in data.get("scenario", []):
+            if isinstance(raw, dict) and isinstance(raw.get("id"), str):
+                found[raw["id"]] = {**defaults, **raw}
+    return found
+
+
+def commit_scenario_texts(repo, sha, subdir="acceptance/scenarios"):
+    """The text of every scenario file at a commit, read from git without a
+    checkout. No such folder at that commit gives an empty list."""
+    import subprocess
+    listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "--name-only", sha, f"{subdir}/"],
+                            capture_output=True, text=True)
+    if listed.returncode != 0:
+        return []
+    texts = []
+    for name in sorted(listed.stdout.splitlines()):
+        if not name.endswith(".toml"):
+            continue
+        shown = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{name}"], capture_output=True)
+        if shown.returncode == 0:
+            texts.append(shown.stdout.decode("utf-8", errors="replace"))
+    return texts
+
+
+def changed_ids(repo, sha, paths):
+    """Ids of the scenarios in `paths` that are new or differ from the same id at
+    the commit. Ids are matched across all files, so a scenario moved between
+    files is not new."""
+    old = effective_definitions(commit_scenario_texts(repo, sha))
+    new = effective_definitions(Path(p).read_text() for p in paths)
+    return {sid for sid, definition in new.items() if old.get(sid) != definition}

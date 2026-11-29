@@ -16,7 +16,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from acceptance import checks, runner, scenarios  # noqa: E402
+from acceptance import checks, cost, runner, scenarios  # noqa: E402
 
 
 def write(dirpath, text, name="s.toml"):
@@ -572,8 +572,11 @@ class UsageCount(unittest.TestCase):
         usage.add(self.message("m2", input_tokens=5, output_tokens=2))
         usage.add(self.message("m3"))           # no usage object fields: counted, zero
         usage.add(object())                     # no usage at all: ignored
-        self.assertEqual(usage.drain(), {"calls": 3, "input_tokens": 105, "output_tokens": 12,
-                                         "cache_read_input_tokens": 40, "cache_creation_input_tokens": 0})
+        got = usage.drain()
+        models = got.pop("models")
+        self.assertEqual(got, {"calls": 3, "input_tokens": 105, "output_tokens": 12,
+                               "cache_read_input_tokens": 40, "cache_creation_input_tokens": 0})
+        self.assertEqual(models["unknown"]["calls"], 3)       # these fakes carry no model id
         self.assertEqual(usage.drain()["calls"], 0)
 
 
@@ -1206,3 +1209,212 @@ class ScenarioFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsagePerModel(unittest.TestCase):
+    def test_usage_is_kept_per_model_and_counted_once_per_message(self):
+        from types import SimpleNamespace
+        from acceptance import guards
+        usage = guards.Usage()
+
+        def message(mid, model, **fields):
+            return SimpleNamespace(id=mid, model=model, usage=SimpleNamespace(**fields))
+        first = message("m1", "claude-haiku-4-5-20251001", input_tokens=10, output_tokens=2)
+        usage.add(first)
+        usage.add(first)
+        usage.add(message("m2", "claude-sonnet-4-5", input_tokens=7, output_tokens=1))
+        got = usage.drain()
+        self.assertEqual(got["calls"], 2)
+        self.assertEqual(got["models"]["claude-haiku-4-5-20251001"]["input_tokens"], 10)
+        self.assertEqual(got["models"]["claude-sonnet-4-5"]["output_tokens"], 1)
+        self.assertEqual(usage.drain()["models"], {})
+
+
+class Baseline(unittest.TestCase):
+    SCEN = """
+        [defaults]
+        reset = ["tasks"]
+
+        [[scenario]]
+        id = "keep"
+        [[scenario.turn]]
+        say = "one"
+
+        [[scenario]]
+        id = "edit"
+        [[scenario.turn]]
+        say = "two"
+    """
+
+    def git(self, repo, *args):
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                       check=True, capture_output=True)
+
+    def repo_with(self, text, folder=True):
+        repo = Path(tempfile.mkdtemp())
+        self.git(repo, "init", "-q")
+        if folder:
+            (repo / "acceptance" / "scenarios").mkdir(parents=True)
+            (repo / "acceptance" / "scenarios" / "a.toml").write_text(textwrap.dedent(text))
+        else:
+            (repo / "readme").write_text("x")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "base")
+        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        return repo, sha
+
+    def ids(self, repo, sha, text, name="now.toml"):
+        path = write(Path(tempfile.mkdtemp()), text, name)
+        return scenarios.changed_ids(repo, sha, [path])
+
+    def test_only_new_and_changed_ids_are_selected(self):
+        repo, sha = self.repo_with(self.SCEN)
+        now = self.SCEN.replace('say = "two"', 'say = "three"').replace(
+            "[[scenario]]\n        id = \"keep\"", "# a comment only edit\n\n        [[scenario]]\n        id = \"keep\"")
+        now += """
+        [[scenario]]
+        id = "fresh"
+        [[scenario.turn]]
+        say = "new"
+        """
+        self.assertEqual(self.ids(repo, sha, now), {"edit", "fresh"})
+
+    def test_a_scenario_moved_to_another_file_is_not_new(self):
+        repo, sha = self.repo_with(self.SCEN)
+        self.assertEqual(self.ids(repo, sha, self.SCEN, "moved.toml"), set())
+
+    def test_a_defaults_change_selects_every_scenario_in_the_file(self):
+        repo, sha = self.repo_with(self.SCEN)
+        self.assertEqual(self.ids(repo, sha, self.SCEN.replace('["tasks"]', '["tasks", "lists"]')), {"keep", "edit"})
+
+    def test_no_scenarios_folder_or_an_unparseable_file_means_all_are_new(self):
+        repo, sha = self.repo_with("", folder=False)
+        self.assertEqual(self.ids(repo, sha, self.SCEN), {"keep", "edit"})
+        repo, sha = self.repo_with("this is [not toml")
+        self.assertEqual(self.ids(repo, sha, self.SCEN), {"keep", "edit"})
+
+    def test_an_old_file_with_fields_the_validator_rejects_still_compares(self):
+        old = self.SCEN.replace('id = "keep"', 'id = "keep"\n        retired_field = 1')
+        repo, sha = self.repo_with(old)
+        self.assertEqual(self.ids(repo, sha, self.SCEN), {"keep"})
+
+    def test_nothing_changed_runs_nothing_and_exits_0(self):
+        # The real scenarios compared with this very commit: nothing to run, no model, no workspace.
+        sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--baseline", "--commit", "HEAD"],
+                              capture_output=True, text=True)
+        if scenarios.changed_ids(REPO, sha, scenarios.default_files()):
+            self.skipTest("the working tree has scenario edits")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("no scenario is new or changed since " + sha[:12], done.stdout)
+
+    def test_baseline_needs_a_commit(self):
+        self.assertEqual(runner.main(["--baseline", "--check"]), 2)
+
+
+class KnownLimitSkipAndRerun(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), *args],
+                              capture_output=True, text=True)
+
+    def test_skipped_by_default_and_included_with_the_flag(self):
+        plain = self.run_cli("--check")
+        self.assertNotIn("cancel-that-then-both/text  (", plain.stdout)
+        self.assertIn("skipped as known limits (4)", plain.stdout)
+        self.assertIn("--include-known-limits", plain.stdout)
+        flagged = self.run_cli("--check", "--include-known-limits")
+        self.assertIn("cancel-that-then-both/text  (", flagged.stdout)
+        self.assertNotIn("skipped as known limits", flagged.stdout)
+
+    def test_all_chosen_known_limits_is_an_error_naming_the_flag(self):
+        done = self.run_cli("--check", "--only", "cancel-that-then-both")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("--include-known-limits", done.stderr)
+        self.assertEqual(self.run_cli("--check", "--only", "cancel-that-then-both",
+                                      "--include-known-limits").returncode, 0)
+
+    def test_a_failing_known_limit_case_is_attempted_once(self):
+        calls = []
+        saved = runner.play_case
+        runner.play_case = lambda *a: (calls.append(1), ([(1, ["reply missing /x/"])], "r", 1))[1]
+        try:
+            case = scenarios.Case(scenarios.Scenario("s", ["text"], "", [], [], [], known_limit="gap"), "text")
+            result = runner.run_case(case, None, None, None, None)
+        finally:
+            runner.play_case = saved
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result.status, "FAIL")
+        self.assertFalse(result.rerun)
+        self.assertEqual(runner.exit_code([result]), 0)
+        self.assertIn("known limit, not rerun", runner.format_report([result], "a" * 40, "t.toml", 1))
+
+    def test_the_report_lists_what_was_skipped(self):
+        case = scenarios.Case(scenarios.Scenario("s", ["text"], "", [], [], []), "text")
+        report = runner.format_report([runner.CaseResult(case, "PASS")], "a" * 40, "t.toml", 1,
+                                      unchanged=["u1", "u2"], known_skipped=["k1"])
+        self.assertIn("skipped as unchanged since the baseline (2): u1, u2", report)
+        self.assertIn("skipped as known limits (1): k1", report)
+
+
+class Cost(unittest.TestCase):
+    def case(self, name):
+        return scenarios.Case(scenarios.Scenario(name, ["text"], "", [], [], []), "text")
+
+    def test_pricing_math_and_dated_ids(self):
+        counts = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+                  "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 1_000_000}
+        dollars, estimated = cost.model_cost("claude-haiku-4-5-20251001", counts)
+        self.assertAlmostEqual(dollars, 1.00 + 5.00 + 0.10 + 1.25)
+        self.assertFalse(estimated)
+        self.assertAlmostEqual(cost.model_cost("claude-sonnet-4-5-20250929", counts)[0], 3 + 15 + 0.3 + 3.75)
+
+    def test_an_unknown_model_is_priced_high_and_marked_estimated(self):
+        counts = {"input_tokens": 1_000_000}
+        dollars, estimated = cost.model_cost("claude-future-9", counts)
+        self.assertEqual((dollars, estimated), (3.00, True))
+        text = cost.line({"claude-future-9": counts})
+        self.assertIn("estimated", text)
+        self.assertIn("claude-future-9", text)
+
+    def test_the_cost_line(self):
+        line = cost.line({"claude-haiku-4-5-20251001": {"input_tokens": 500_000, "output_tokens": 100_000}})
+        self.assertEqual(line, "  cost $1.000 at list prices (claude-haiku-4-5-20251001)")
+        self.assertIn("$0.000", cost.line({}))
+
+    def test_the_run_stops_once_the_cost_passes_the_cap(self):
+        spent = iter([0.40, 1.04, 2.0])
+        ran = []
+
+        def one(case):
+            ran.append(case.name)
+            return runner.CaseResult(case, "PASS")
+        results, stopped = runner.run_all([self.case(f"c{i}") for i in range(3)], one,
+                                          cost_so_far=lambda: next(spent), max_cost=1.00)
+        self.assertEqual(len(ran), 2)
+        self.assertEqual(stopped, "spending cap: $1.04 passed the $1.00 limit (--max-cost)")
+        self.assertEqual(runner.exit_code(results, stopped), 2)
+
+    def test_exactly_at_the_cap_goes_on(self):
+        results, stopped = runner.run_all([self.case("a"), self.case("b")],
+                                          lambda c: runner.CaseResult(c, "PASS"),
+                                          cost_so_far=lambda: 1.00, max_cost=1.00)
+        self.assertEqual((len(results), stopped), (2, ""))
+
+    def test_the_report_ends_with_the_cost_line_also_when_stopped(self):
+        models = {"claude-haiku-4-5": {"input_tokens": 1_000_000}}
+        usage = {"calls": 1, "input_tokens": 1_000_000, "output_tokens": 0,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        done = [runner.CaseResult(self.case("a"), "PASS")]
+        for stopped in ("", "spending cap: $1.04 passed the $1.00 limit (--max-cost)"):
+            report = runner.format_report(done, "a" * 40, "t.toml", 1, usage=usage, models=models,
+                                          stopped=stopped, planned=2)
+            self.assertEqual(report.splitlines()[-1], "  cost $1.000 at list prices (claude-haiku-4-5)")
+        self.assertIn("STOPPED EARLY", report)
+        self.assertIn("spending cap", report)
+
+    def test_max_cost_must_be_positive(self):
+        self.assertEqual(runner.parse(["--check"]).max_cost, 1.00)
+        self.assertEqual(runner.parse(["--check", "--max-cost", "2.5"]).max_cost, 2.5)
+        for bad in ("0", "-1", "abc", "nan"):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                runner.parse(["--check", "--max-cost", bad])

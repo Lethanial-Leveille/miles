@@ -52,6 +52,7 @@ class Outbox:
 class Usage:
     """Claude usage as the API reported it, summed from the response objects.
     Counted once per message id, so a final message read twice is not doubled.
+    Kept per model too (message.model), because the price differs by model.
     Only counts and sums, never content."""
     FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
               "cache_creation_input_tokens")
@@ -59,25 +60,36 @@ class Usage:
     def __init__(self):
         self._lock = threading.Lock()
         self._seen = set()
+        self._reset()
+
+    def _reset(self):
         self.totals = {"calls": 0, **{f: 0 for f in self.FIELDS}}
+        self.models = {}
 
     def add(self, message):
         usage = getattr(message, "usage", None)
         if usage is None:
             return
         key = getattr(message, "id", None) or id(message)
+        model = getattr(message, "model", None)
+        model = model if isinstance(model, str) and model else "unknown"
         with self._lock:
             if key in self._seen:
                 return
             self._seen.add(key)
+            mine = self.models.setdefault(model, {"calls": 0, **{f: 0 for f in self.FIELDS}})
             self.totals["calls"] += 1
+            mine["calls"] += 1
             for field in self.FIELDS:
-                self.totals[field] += int(getattr(usage, field, 0) or 0)
+                n = int(getattr(usage, field, 0) or 0)
+                self.totals[field] += n
+                mine[field] += n
 
     def drain(self):
+        """The totals plus "models": the same counts per model id."""
         with self._lock:
-            out = dict(self.totals)
-            self.totals = {"calls": 0, **{f: 0 for f in self.FIELDS}}
+            out = {**self.totals, "models": self.models}
+            self._reset()
         return out
 
 
