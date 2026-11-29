@@ -22,25 +22,26 @@
 | 7 | [CI](#ci) | queued |
 | 8 | [Cloud coding sessions](#cloud-coding-sessions) | queued |
 | 9 | [SEC5](#sec5) | queued |
-| 10 | [Own the tutoring calendar](#own-the-tutoring-calendar) | queued |
-| 11 | [Tutoring prep and tracking with Evallo Prepwork](#tutoring-prep-and-tracking-with-evallo-prepwork) | queued |
-| 12 | [Mission Control v0](#mission-control-v0) | queued |
-| 13 | [SEC4 and SEC6](#sec4-and-sec6) | queued |
-| 14 | [Release control](#release-control) | queued |
-| 15 | [Tutoring reply handling and Evallo commands from Nova](#tutoring-reply-handling-and-evallo-commands-from-nova) | queued |
-| 16 | [Planner bugs and security cleanup](#planner-bugs-and-security-cleanup) | queued |
-| 17 | [Model audit](#model-audit-local-models-for-background-jobs) | queued |
-| 18 | [School](#school-assignments-and-study-plans) | queued |
-| 19 | [Routine](#routine) | planned |
-| 20 | [Jobs](#jobs) | planned |
-| 21 | [Learning](#learning-learn-and-quiz-sessions) | queued |
-| 22 | [Kitchen](#kitchen) | planned |
-| 23 | [Directions](#directions) | queued |
-| 24 | [Nova on iPad and Mac, with a design system](#nova-on-ipad-and-mac-with-a-design-system) | queued |
-| 25 | [Full security audit](#full-security-audit) | queued, before the errand worker uses any real account or runs unattended |
-| 26 | [Errand worker](#errand-worker) | queued |
-| 27 | [Passive memory](#passive-memory) | queued |
-| 28 | [Proactive layer](#proactive-layer) | queued |
+| 10 | [Harness record and replay, and affected scenarios only](#harness-record-and-replay-and-affected-scenarios-only) | queued, Medium |
+| 11 | [Own the tutoring calendar](#own-the-tutoring-calendar) | queued |
+| 12 | [Tutoring prep and tracking with Evallo Prepwork](#tutoring-prep-and-tracking-with-evallo-prepwork) | queued |
+| 13 | [Mission Control v0](#mission-control-v0) | queued |
+| 14 | [SEC4 and SEC6](#sec4-and-sec6) | queued |
+| 15 | [Release control](#release-control) | queued |
+| 16 | [Tutoring reply handling and Evallo commands from Nova](#tutoring-reply-handling-and-evallo-commands-from-nova) | queued |
+| 17 | [Planner bugs and security cleanup](#planner-bugs-and-security-cleanup) | queued |
+| 18 | [Model audit](#model-audit-local-models-for-background-jobs) | queued |
+| 19 | [School](#school-assignments-and-study-plans) | queued |
+| 20 | [Routine](#routine) | planned |
+| 21 | [Jobs](#jobs) | planned |
+| 22 | [Learning](#learning-learn-and-quiz-sessions) | queued |
+| 23 | [Kitchen](#kitchen) | planned |
+| 24 | [Directions](#directions) | queued |
+| 25 | [Nova on iPad and Mac, with a design system](#nova-on-ipad-and-mac-with-a-design-system) | queued |
+| 26 | [Full security audit](#full-security-audit) | queued, before the errand worker uses any real account or runs unattended |
+| 27 | [Errand worker](#errand-worker) | queued |
+| 28 | [Passive memory](#passive-memory) | queued |
+| 29 | [Proactive layer](#proactive-layer) | queued |
 
 Later, not scheduled: [Cronometer with Halo](#later), voice speed work, Halo, Environmental Intelligence.
 
@@ -171,6 +172,15 @@ Carried into this item: the Mac repo's `src/tests/test_evallo_tools.py` imports 
 ## SEC5
 
 **Status:** queued. Login tokens that expire and can be revoked. Security work is tracked by its SEC number here with one neutral line; details stay out of this public repo.
+
+## Harness record and replay, and affected scenarios only
+
+**Status:** queued, Medium. The real model scenario runs cost too much to repeat on every change; the harness already skips known limit scenarios, runs only new or changed scenarios against a baseline (`--baseline`) and stops at a spending cap (`--max-cost`). Two further savings:
+
+* **Record and replay.** Record the model's replies once and replay them on later runs. A live run is needed only when the model, the system prompt or the tool schemas change, and one live run is still required before each deploy.
+* **Affected scenarios only.** Run only the scenarios that the changed files can affect, and run the full set whenever `brain.py`, the prompt or the tool registry changes.
+
+Scope and contract are written when its turn comes, shown to him first like every phase.
 
 ## Own the tutoring calendar
 
