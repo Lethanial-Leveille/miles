@@ -71,6 +71,7 @@ def test_the_tool_refuses_canceled_with_the_same_words():
     assert notice == evallo_tools.CANCELED_TOOL_NOTICE
     assert "Nothing was changed" not in notice and "nothing else" not in notice
     assert "Canceled was not changed" in notice
+    assert not claims_action(notice)
 
 
 def test_the_refusal_cancels_a_speculative_call_already_started(turn, db):

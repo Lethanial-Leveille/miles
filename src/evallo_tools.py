@@ -74,12 +74,14 @@ CANCELED_FROM_CHAT = (
 
 # What the tool tells the model. It speaks only for the Canceled part: other
 # tools in the same turn may have changed or staged something, so it must not
-# say nothing was changed.
+# say nothing was changed. Its first sentence holds no claim word, so a model
+# that relays it word for word is not read as claiming a change.
 CANCELED_TOOL_NOTICE = (
-    "I can't mark a session Canceled from chat or voice. It emails the family and "
-    "can't be undone, so it is only offered on the follow up question I send after "
-    "the session ends. Tell him that Canceled was not changed, in your own words, "
-    "and report anything else this turn did or staged as you normally would.")
+    "That can't be done from chat or voice. Marking a session Canceled emails the "
+    "family and can't be undone, so it is only offered on the follow up question I "
+    "send after the session ends. Tell him that Canceled was not changed, in your "
+    "own words, and report anything else this turn did or staged as you normally "
+    "would.")
 
 _CANCEL_WORD = re.compile(r"\bcancel(?:l?ed|l?ing|lation)?\b", re.I)
 _CANCELED_WORD = re.compile(r"\b(?:cancel(?:l)?ed|cancellation)\b", re.I)
