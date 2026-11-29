@@ -14,6 +14,7 @@ the model cannot approve its own proposal.
 """
 
 import json
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -63,6 +64,36 @@ def _parse_start(text):
     return start if start.tzinfo else start.replace(tzinfo=EVALLO_TZ)
 
 
+# The one reply to a chat or voice request to mark a session Canceled, written
+# by code so the model never asks for a time, proposes a session or asks him to
+# confirm. Its first sentence holds no claim word, so the claim scan passes it.
+CANCELED_FROM_CHAT = (
+    "I can't do that one from chat or voice. Marking a session Canceled emails the "
+    "family and can't be undone, so it is only offered on the follow up question I "
+    "send after the session ends. Nothing was changed.")
+
+_CANCEL_WORD = re.compile(r"\bcancel(?:l?ed|l?ing|lation)?\b", re.I)
+_CANCELED_WORD = re.compile(r"\b(?:cancel(?:l)?ed|cancellation)\b", re.I)
+_MARK_WORD = re.compile(r"\b(?:mark|set|log|record)\b", re.I)
+_IN_EVALLO = re.compile(r"\bin evallo\b", re.I)
+# A question about what happened ("did Alex's session get canceled?") is a read
+# and keeps its normal turn.
+_STATUS_QUESTION = re.compile(r"^\W*(?:did|was|were|is|has|have|had|when|why|who|which)\b", re.I)
+
+
+def asks_to_cancel_session(text):
+    """Whether a message asks to mark a session's status Canceled: a marking
+    verb (mark, set, log, record) with "canceled", or a cancel word with "in
+    Evallo". A request to cancel an upcoming session ("cancel Jordan's Thursday
+    session") is not caught and keeps its normal turn, where the calendar guard
+    refuses any write to an Evallo event."""
+    text = text or ""
+    if _STATUS_QUESTION.match(text):
+        return False
+    return bool((_MARK_WORD.search(text) and _CANCELED_WORD.search(text))
+                or (_CANCEL_WORD.search(text) and _IN_EVALLO.search(text)))
+
+
 def _say(result):
     # The script's message is written to be read aloud already.
     return result["message"]
@@ -110,10 +141,7 @@ def set_session_status(student_first_name, start, status, dry_run, length_minute
         # Canceled emails the whole family and cannot be undone. It is offered
         # only by the follow up question after a session, which names the exact
         # session by id (tutoring follow ups contract). Never from chat.
-        raise ToolNotice(
-            "Canceled emails the family and cannot be undone, so I do not do it "
-            "from chat. It is only offered by the follow up question I send after "
-            "a session ends. Tell him that, and offer Completed or No Show instead.")
+        raise ToolNotice(f"Say exactly this and nothing else: {CANCELED_FROM_CHAT}")
 
     if dry_run:
         return _say(run_script(name, when, status, real=False, minutes=length_minutes))

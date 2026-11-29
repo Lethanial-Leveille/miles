@@ -43,7 +43,7 @@ Pi first (the routes must exist), then the phone build (so a push can be answere
 4. Verify read only over SSH: service up, journal clean, `/approvals/...` routes answer 401 without a login, `evallo_filter` outcome is `active`, schema 50.
 5. Harness, after: `scripts/accept --commit f771dfe-or-the-merge-sha --scenarios acceptance/scenarios/tasks.toml` (nothing may regress against the baseline) and `--scenarios acceptance/scenarios/followups.toml`. All five scenarios must pass, including `followup-canceled-from-chat-is-refused`, which is the only one that uses the model and has never been run. The harness uses a copy of the live database, stubs every push and sends nothing to Evallo or the phone. If the chat scenario fails, stop and tell Lethanial before stage 2.
 
-Rollback: `git reset --hard <recorded commit>` on the Pi and `./scripts/deploy.sh`. Keep the database. Old code ignores the new approval kinds.
+Rollback: on the Pi, `cd ~/miles && git reset --hard <recorded commit> && sudo systemctl restart miles-voice miles-server`, then the Mac sessions push (step 3). Not `./scripts/deploy.sh`: it runs `git pull --ff-only origin main` and would bring the new commit straight back. For a lasting rollback, revert on main and push first, then run `./scripts/deploy.sh`. Keep the database. Old code ignores the new approval kinds.
 
 ### Stage 2: Mac code (needs your go ahead)
 

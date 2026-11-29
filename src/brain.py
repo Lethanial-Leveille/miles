@@ -1484,6 +1484,17 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     timing.note_model(model)
     user_message_id = save_message("user", user_text, device=device, channel=channel)
 
+    # A request to mark a tutoring session Canceled gets one fixed refusal from
+    # code on every channel, before the intent step and the model: Canceled is
+    # only offered by the follow up question after a session. The tool's own
+    # refusal stays as the second layer.
+    if evallo_tools.asks_to_cancel_session(user_text):
+        refusal = evallo_tools.CANCELED_FROM_CHAT
+        if device == "app":
+            _log_app_turn(channel, None, SimpleNamespace(kind="refuse", text=refusal), 0.0)
+        return await _answer_in_code(refusal, user_text, device, channel, tier, on_text,
+                                     None, safety, possible=False)
+
     # Decide what this turn may change before the model sees any tool. A turn
     # that fails the cheap check gets no mutating tool at all.
     choice = pending_action.take_choice()
