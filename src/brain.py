@@ -1490,6 +1490,8 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     # refusal stays as the second layer.
     if evallo_tools.asks_to_cancel_session(user_text):
         refusal = evallo_tools.CANCELED_FROM_CHAT
+        if speculation is not None:
+            speculation.cancel()
         if device == "app":
             _log_app_turn(channel, None, SimpleNamespace(kind="refuse", text=refusal), 0.0)
         return await _answer_in_code(refusal, user_text, device, channel, tier, on_text,

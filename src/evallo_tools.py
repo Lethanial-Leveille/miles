@@ -72,6 +72,15 @@ CANCELED_FROM_CHAT = (
     "family and can't be undone, so it is only offered on the follow up question I "
     "send after the session ends. Nothing was changed.")
 
+# What the tool tells the model. It speaks only for the Canceled part: other
+# tools in the same turn may have changed or staged something, so it must not
+# say nothing was changed.
+CANCELED_TOOL_NOTICE = (
+    "I can't mark a session Canceled from chat or voice. It emails the family and "
+    "can't be undone, so it is only offered on the follow up question I send after "
+    "the session ends. Tell him that Canceled was not changed, in your own words, "
+    "and report anything else this turn did or staged as you normally would.")
+
 _CANCEL_WORD = re.compile(r"\bcancel(?:l?ed|l?ing|lation)?\b", re.I)
 _CANCELED_WORD = re.compile(r"\b(?:cancel(?:l)?ed|cancellation)\b", re.I)
 _MARK_WORD = re.compile(r"\b(?:mark|set|log|record)\b", re.I)
@@ -141,7 +150,7 @@ def set_session_status(student_first_name, start, status, dry_run, length_minute
         # Canceled emails the whole family and cannot be undone. It is offered
         # only by the follow up question after a session, which names the exact
         # session by id (tutoring follow ups contract). Never from chat.
-        raise ToolNotice(f"Say exactly this and nothing else: {CANCELED_FROM_CHAT}")
+        raise ToolNotice(CANCELED_TOOL_NOTICE)
 
     if dry_run:
         return _say(run_script(name, when, status, real=False, minutes=length_minutes))

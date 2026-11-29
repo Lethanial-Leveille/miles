@@ -67,4 +67,24 @@ def test_a_cancel_that_is_not_caught_keeps_its_normal_turn(turn, db):
 def test_the_tool_refuses_canceled_with_the_same_words():
     with pytest.raises(ToolNotice) as exc:
         evallo_tools.set_session_status("Alex", "2026-11-28T16:15", "Canceled", dry_run=False)
-    assert evallo_tools.CANCELED_FROM_CHAT in str(exc.value)
+    notice = str(exc.value)
+    assert notice == evallo_tools.CANCELED_TOOL_NOTICE
+    assert "Nothing was changed" not in notice and "nothing else" not in notice
+    assert "Canceled was not changed" in notice
+
+
+def test_the_refusal_cancels_a_speculative_call_already_started(turn, db):
+    class Spec:
+        cancelled = 0
+
+        def cancel(self):
+            self.cancelled += 1
+
+    import brain
+    spec = Spec()
+    text = FIRES[1]
+    # turn.run does not take a speculation, so call the entry point the same way it does.
+    result = asyncio.run(brain.ask_nova_async(text, tier="hokage", channel="voice", device="pi",
+                                              speculation=spec))
+    assert result.text == evallo_tools.CANCELED_FROM_CHAT
+    assert spec.cancelled == 1
