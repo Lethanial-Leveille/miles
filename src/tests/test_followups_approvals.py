@@ -527,9 +527,10 @@ def test_heartbeat_and_job_report_accept_the_new_names(client, agent, monkeypatc
     assert r.status_code == 200
 
 
-def test_schema_version_stays_fifty(db):
+def test_follow_ups_add_no_migration(db):
+    # Follow ups add no migration: the schema is main's (51 since the timing columns).
     conn = sqlite3.connect(database.DB_PATH)
-    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 50
+    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 51
 
 
 # ── review fixes: one transaction for Yes, one winner per claim, one push in flight ──

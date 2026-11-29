@@ -1166,7 +1166,7 @@ class ScenarioFiles(unittest.TestCase):
     def test_every_scenario_id_is_in_one_file_and_the_default_is_all_of_them_core_first(self):
         files = scenarios.default_files()
         self.assertEqual(files[0], scenarios.CORE_FILE)
-        self.assertEqual({f.name for f in files}, {"core.toml", "tasks.toml", "claims.toml"})
+        self.assertEqual({f.name for f in files}, {"core.toml", "tasks.toml", "claims.toml", "followups.toml"})
         ids = [s.id for s in scenarios.load_all(files)]
         self.assertEqual(len(ids), len(set(ids)))
 
