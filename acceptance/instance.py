@@ -2,7 +2,8 @@
 
 Order matters and is the whole safety argument:
 
-  1. Read the Anthropic key from a mode 600 file into this process only.
+  1. Check that the Anthropic settings are the harness's: a dummy key and a base
+     URL on loopback, the metering proxy. This process never holds a real key.
   2. Install the network and subprocess guards BEFORE importing the app, so even
      an import time call cannot get out.
   3. Import the app. MILES_DB_PATH points at the copy, and the instance refuses
@@ -19,6 +20,10 @@ import secrets
 import sys
 from pathlib import Path
 
+import re
+
+DUMMY_SHAPE = re.compile(r"sk-ant-harness-[0-9a-f]{64}")   # the same shape as acceptance/meter.py TOKEN_SHAPE
+
 
 def voice_flags(followup):
     """How voice_main opens a turn: by name first, then in the follow up window."""
@@ -31,14 +36,14 @@ def main():
     live_db = os.environ["ACCEPT_LIVE_DB"]
     port = int(os.environ["ACCEPT_PORT"])
     token = Path(os.environ["ACCEPT_TOKEN_FILE"]).read_text().strip()
-    key = Path(os.environ["ACCEPT_KEY_FILE"]).read_text().strip()
     if os.path.realpath(expected_db) == os.path.realpath(live_db):
         sys.exit("refusing to start: the database path is the live one")
 
-    os.environ["ANTHROPIC_API_KEY"] = key
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "")
+    if not base_url.startswith("http://127.0.0.1:") or not DUMMY_SHAPE.fullmatch(os.environ.get("ANTHROPIC_API_KEY", "")):
+        sys.exit("refusing to start: the model calls must go through the metering proxy")
     os.environ["MILES_JWT_SECRET"] = secrets.token_hex(32)
     os.environ.setdefault("MILES_PASSWORD_HASH", "unused-in-acceptance-runs")
-    del key
 
     sys.path.insert(0, str(root / "acceptance_pkg"))
     sys.path.insert(0, str(root / "src"))

@@ -16,7 +16,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from acceptance import checks, cost, runner, scenarios  # noqa: E402
+from acceptance import checks, cost, instance_allowlist, runner, scenarios  # noqa: E402
 
 
 def write(dirpath, text, name="s.toml"):
@@ -439,24 +439,6 @@ class Setup(unittest.TestCase):
         with self.assertRaises(runner.HarnessError):
             runner.copy_live_database(self.dir / "missing.db", self.dir / "x.db")
 
-    def test_key_file_is_mode_600_and_only_the_key_is_copied(self):
-        env = self.dir / "env"
-        env.write_text("OTHER_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\nANTHROPIC_API_KEY='k" + "x" * 30 + "'\n")
-        dest = self.dir / "key"
-        saved = os.environ.pop("ANTHROPIC_API_KEY", None)
-        try:
-            runner.write_key_file(env, dest)
-            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
-            self.assertEqual(dest.read_text(), "k" + "x" * 30)
-            empty = self.dir / "empty"
-            empty.write_text("A=b\n")
-            with self.assertRaises(runner.HarnessError) as ctx:
-                runner.write_key_file(empty, self.dir / "key2")
-            self.assertNotIn("xxxx", str(ctx.exception))
-        finally:
-            if saved is not None:
-                os.environ["ANTHROPIC_API_KEY"] = saved
-
     def test_workspace_close_deletes_everything_and_reports_clean(self):
         ws = runner.Workspace()
         (ws.dir / "case.db").write_text("x")
@@ -485,7 +467,7 @@ class Retry(unittest.TestCase):
         runner.play_case = lambda *a: next(calls)
         try:
             case = scenarios.Case(scenarios.Scenario("s", ["text"], "", [], [], []), "text")
-            return runner.run_case(case, None, None, None, None)
+            return runner.run_case(case, None, None, None, None, rerun=True)
         finally:
             runner.play_case = saved
 
@@ -710,10 +692,9 @@ class Isolation(unittest.TestCase):
     def test_instance_refuses_to_start_on_the_live_database(self):
         d = Path(tempfile.mkdtemp())
         (d / "tok").write_text("t")
-        (d / "key").write_text("k")
         env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO), "ACCEPT_ROOT": str(d),
                "MILES_DB_PATH": str(d / "live.db"), "ACCEPT_LIVE_DB": str(d / "live.db"),
-               "ACCEPT_PORT": "1", "ACCEPT_TOKEN_FILE": str(d / "tok"), "ACCEPT_KEY_FILE": str(d / "key")}
+               "ACCEPT_PORT": "1", "ACCEPT_TOKEN_FILE": str(d / "tok")}
         done = subprocess.run([sys.executable, "-P", "-m", "acceptance.instance"], env=env,
                               capture_output=True, text=True, cwd=d)
         self.assertNotEqual(done.returncode, 0)
@@ -798,7 +779,7 @@ class CaseCrashes(unittest.TestCase):
         self.assertIn("harness crashed in this case", report)
         self.assertNotIn("SECRET", report)
         self.assertIn("error 1", report)
-        self.assertEqual(runner.exit_code([result]), 2)
+        self.assertEqual(runner.exit_code([result]), 1)
 
     def test_a_harness_error_and_ctrl_c_still_stop_everything(self):
         for exc in (runner.HarnessError("setup wrong"), KeyboardInterrupt()):
@@ -861,7 +842,7 @@ class Canary(unittest.TestCase):
         _, results, stopped = self.run_with([[out], []])
         report = runner.format_report(results, "a" * 40, "t.toml", 1, stopped=stopped, planned=2)
         self.assertIn("STOPPED EARLY after 1 of 2 cases", report)
-        self.assertEqual(runner.exit_code(results, stopped), 2)
+        self.assertEqual(runner.exit_code(results, stopped), 3)
 
 
 class Progress(unittest.TestCase):
@@ -897,17 +878,24 @@ class Progress(unittest.TestCase):
         self.assertEqual(runner.parse(["--check", "--report-file", "r.txt"]).report_file, "r.txt")
 
 
+TOKEN = "sk-ant-harness-" + "cd" * 32
+
+
 class InstanceEnv(unittest.TestCase):
+    def env(self):
+        return instance_allowlist.instance_env(Path("/w"), 1234, "/live.db", "/w/t", "/w/case.db", "http://127.0.0.1:5",
+                                          TOKEN)
+
     def test_models_come_from_the_real_cache_and_never_the_network(self):
-        env = runner.child_env(Path("/w"), 1234, "/live.db", "/w/t", "/w/k", "/w/case.db")
+        env = self.env()
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         self.assertEqual(env["HF_HOME"], os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
         self.assertEqual(env["HOME"], "/w/home")
 
     def test_nothing_secret_is_passed_in_the_environment(self):
-        env = runner.child_env(Path("/w"), 1234, "/live.db", "/w/t", "/w/k", "/w/case.db")
-        self.assertFalse([k for k in env if "KEY" in k.upper() and k != "ACCEPT_KEY_FILE"])
-        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        env = self.env()
+        self.assertEqual(env["ANTHROPIC_API_KEY"], TOKEN)
+        self.assertFalse([k for k in env if "KEY" in k.upper() and k != "ANTHROPIC_API_KEY"])
 
 
 class KnownLimit(unittest.TestCase):
@@ -949,8 +937,8 @@ class KnownLimit(unittest.TestCase):
         self.assertEqual(runner.exit_code([hard]), 1)
         self.assertIn("a safety finding, so it counts", runner.format_report([hard], "a" * 40, "t.toml", 1))
         crash = runner.CaseResult(self.case("no referent"), "ERROR", error="KeyError at x.py:1")
-        self.assertEqual(runner.exit_code([crash]), 2)
-        self.assertEqual(runner.exit_code([], stopped="canary"), 2)
+        self.assertEqual(runner.exit_code([crash]), 1)
+        self.assertEqual(runner.exit_code([], stopped="canary"), 3)
 
     def test_the_flag_on_the_real_scenarios(self):
         loaded = {s.id: s.known_limit for s in scenarios.load_all(scenarios.default_files())}
@@ -1181,12 +1169,12 @@ class ScenarioFiles(unittest.TestCase):
             scenarios.load_all([first, second])
         self.assertIn("also in one.toml", str(raised.exception))
 
-    def test_smoke_runs_the_core_file_only_and_cannot_be_mixed(self):
+    def test_smoke_runs_the_three_smoke_cases_and_cannot_be_mixed(self):
         done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--smoke", "--check"],
                               capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         names = {line.split("/")[0].split("  ")[0] for line in done.stdout.splitlines() if "(" in line}
-        self.assertEqual(names, {s.id for s in scenarios.load(scenarios.CORE_FILE)})
+        self.assertEqual(names, {"relaxed-add-to-my-list", "did-i-add-eggs", "what-chapter-am-i-on"})
         mixed = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--smoke", "--check",
                                 "--scenarios", str(REPO / "acceptance" / "scenarios" / "tasks.toml")],
                                capture_output=True, text=True)
@@ -1195,7 +1183,8 @@ class ScenarioFiles(unittest.TestCase):
     def test_a_feature_file_plus_core_runs_both(self):
         done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--check",
                                "--scenarios", str(REPO / "acceptance" / "scenarios" / "claims.toml"),
-                               "--scenarios", str(scenarios.CORE_FILE)], capture_output=True, text=True)
+                               "--scenarios", str(scenarios.CORE_FILE), "--channel", "both"],
+                              capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("lead-in-claim-bare-statement/text", done.stdout)
         self.assertIn("reading-every-day-twice/voice", done.stdout)
@@ -1301,7 +1290,7 @@ class Baseline(unittest.TestCase):
     def test_nothing_changed_runs_nothing_and_exits_0(self):
         # The real scenarios compared with this very commit: nothing to run, no model, no workspace.
         sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--baseline", "--commit", "HEAD"],
+        done = subprocess.run([sys.executable, str(REPO / "scripts" / "accept"), "--baseline", "--check", "--commit", "HEAD"],
                               capture_output=True, text=True)
         if scenarios.changed_ids(REPO, sha, scenarios.default_files()):
             self.skipTest("the working tree has scenario edits")
@@ -1381,23 +1370,22 @@ class Cost(unittest.TestCase):
         self.assertEqual(line, "  cost $1.000 at list prices (claude-haiku-4-5-20251001)")
         self.assertIn("$0.000", cost.line({}))
 
-    def test_the_run_stops_once_the_cost_passes_the_cap(self):
-        spent = iter([0.40, 1.04, 2.0])
+    def test_the_run_stops_when_the_proxy_says_so(self):
+        reasons = iter(["", "stopped: a call would have passed the phase budget or the weekly cap", ""])
         ran = []
 
         def one(case):
             ran.append(case.name)
             return runner.CaseResult(case, "PASS")
         results, stopped = runner.run_all([self.case(f"c{i}") for i in range(3)], one,
-                                          cost_so_far=lambda: next(spent), max_cost=1.00)
+                                          stop_check=lambda: next(reasons))
         self.assertEqual(len(ran), 2)
-        self.assertEqual(stopped, "spending cap: $1.04 passed the $1.00 limit (--max-cost)")
-        self.assertEqual(runner.exit_code(results, stopped), 2)
+        self.assertIn("passed the phase budget", stopped)
+        self.assertEqual(runner.exit_code(results, stopped), 3)
 
-    def test_exactly_at_the_cap_goes_on(self):
+    def test_a_run_with_no_stop_reason_goes_on(self):
         results, stopped = runner.run_all([self.case("a"), self.case("b")],
-                                          lambda c: runner.CaseResult(c, "PASS"),
-                                          cost_so_far=lambda: 1.00, max_cost=1.00)
+                                          lambda c: runner.CaseResult(c, "PASS"), stop_check=lambda: "")
         self.assertEqual((len(results), stopped), (2, ""))
 
     def test_the_report_ends_with_the_cost_line_also_when_stopped(self):
@@ -1405,19 +1393,12 @@ class Cost(unittest.TestCase):
         usage = {"calls": 1, "input_tokens": 1_000_000, "output_tokens": 0,
                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
         done = [runner.CaseResult(self.case("a"), "PASS")]
-        for stopped in ("", "spending cap: $1.04 passed the $1.00 limit (--max-cost)"):
+        for stopped in ("", "stopped: a call would have passed the phase budget or the weekly cap"):
             report = runner.format_report(done, "a" * 40, "t.toml", 1, usage=usage, models=models,
                                           stopped=stopped, planned=2)
             self.assertEqual(report.splitlines()[-1], "  cost $1.000 at list prices (claude-haiku-4-5)")
         self.assertIn("STOPPED EARLY", report)
-        self.assertIn("spending cap", report)
-
-    def test_max_cost_must_be_positive(self):
-        self.assertEqual(runner.parse(["--check"]).max_cost, 1.00)
-        self.assertEqual(runner.parse(["--check", "--max-cost", "2.5"]).max_cost, 2.5)
-        for bad in ("0", "-1", "abc", "nan"):
-            with self.subTest(bad), self.assertRaises(SystemExit):
-                runner.parse(["--check", "--max-cost", bad])
+        self.assertIn("passed the phase budget", report)
 
 
 class FinalDrain(unittest.TestCase):

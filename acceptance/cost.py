@@ -1,16 +1,16 @@
 """What a run cost, from the usage the API reported, at list prices.
 
-Dollars per million tokens: (input, output, cache read, cache write 5 minute).
-These are list prices as of Nov 2026. src/config.py MODEL_PRICES_PER_MTOK is the
+Dollars per million tokens: (input, output, cache read, cache write 5 minute),
+read from acceptance/prices.toml (list prices as of Nov 2026). src/config.py MODEL_PRICES_PER_MTOK is the
 app's own copy; the runner never imports src/, so this table is kept here on
 purpose and the two are updated by hand.
 """
 import re
 
-PRICES = {
-    "claude-haiku-4-5": (1.00, 5.00, 0.10, 1.25),
-    "claude-sonnet-4-5": (3.00, 15.00, 0.30, 3.75),
-}
+from . import prices
+
+# The table lives in prices.toml, shared with the metering proxy.
+PRICES = {model: tuple(r / 1_000_000 for r in rates) for model, rates in prices.load().items()}
 # The API may return a dated id (claude-haiku-4-5-20251001); the table is keyed
 # by the alias, and the one dated Sonnet id the spec names maps to it too.
 _DATED = re.compile(r"-\d{8}$")

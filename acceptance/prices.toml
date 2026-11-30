@@ -1,0 +1,15 @@
+# List prices in dollars per million tokens, the same ones src/config.py
+# MODEL_PRICES_PER_MTOK and acceptance/guards.py's old table used (Nov 2026).
+# A model that is not here is refused by the metering proxy: the run stops
+# rather than guess a price. Add a model here, by hand, before it can be used.
+[models."claude-haiku-4-5"]
+input = 1.00
+output = 5.00
+cache_read = 0.10
+cache_write = 1.25
+
+[models."claude-sonnet-4-5"]
+input = 3.00
+output = 15.00
+cache_read = 0.30
+cache_write = 3.75

@@ -15,20 +15,18 @@ report so far up to date. A crash inside one case is an ERROR for that case
 and the run goes on. The first case is the canary: if it, or two cases, make
 the same unexpected outbound call, the run stops early.
 
-What it spends on the model is kept down three ways:
-  --baseline          the --commit is old code, a baseline before a change: run
-                      only the scenarios that are new or changed compared with
-                      the scenario files as they were at that commit. Nothing
-                      left means nothing runs, no model call, exit 0.
-  known limit cases   skipped unless --include-known-limits is given.
-  --max-cost DOLLARS  stop early (exit 2) once the run's cost at list prices
-                      passes it, default 1.00. Checked after each case, so a run
-                      can overshoot by at most one case. The report ends with
-                      the cost line.
+Every model call goes through a local metering proxy (acceptance/meter.py)
+that holds the harness key and enforces the budget on each call. Budgets live in
+a locked SQLite ledger (acceptance/ledger.py): a phase budget fixed by the
+contract's tier and a weekly cap. A run is always bound to a plan:
+  --plan       writes a plan file and prints its hash and estimate, no model call
+  --run-plan   runs exactly that plan, refused if anything changed
+Defaults: text channel, no reruns, an explicit case list that includes the 3
+smoke cases. See docs/work/harness-budget-contract.md.
 
-Exit codes: 0 all passed (flaky allowed), 1 a scenario failed, 2 harness or
-setup error, a case that crashed, or a run stopped early, 3 cleanup left
-something behind.
+Exit codes: 0 every case ran and passed, 1 it finished with failures, 2 refused
+and nothing started, 3 stopped mid-run (budget, cap, unknown model, a canary
+stop, an interrupt) or cleanup left something behind.
 """
 import argparse
 import collections
@@ -36,6 +34,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -54,7 +53,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
-from . import checks, cost, scenarios
+from . import budget, checks, cost, instance_allowlist, ledger, meter, prices, scenarios
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO = PACKAGE_DIR.parent
@@ -77,6 +76,18 @@ class CaseResult:
     turns: int = 0
     seconds: float = 0.0
     error: str = ""                            # ERROR only: exception type and where, never its message
+    instance_log: str = ""                     # last lines of the instance's stderr after an HTTP 5xx or an ERROR, scrubbed
+
+
+LOG_TAIL_LINES = 60
+_KEY_IN_TEXT = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
+
+
+def scrub(text, token=None):
+    """Replace the run token and anything shaped like an Anthropic key with [key]."""
+    if token:
+        text = text.replace(token, "[key]")
+    return _KEY_IN_TEXT.sub("[key]", text)
 
 
 # ── workspace and cleanup ──
@@ -90,6 +101,28 @@ class Workspace:
         self.usage = collections.Counter()      # Claude usage, summed from API responses
         self.models = {}                        # the same, per model id, for the cost
         self.notes = set()                      # (case, turn, text): known false positives, reported only
+        self.api_key = None                     # this run's random dummy key (never printed or logged)
+        self.metered = False                 # True: the proxy counts usage, the instance's drain does not
+        self.meter = None                    # the proxy, so a 5xx can be told apart from a refused call
+        self.log_offset = 0                  # where the current case's part of instance.log starts
+        self.instance_log = ""               # the scrubbed tail kept for the case that just failed
+
+    def capture_instance_log(self):
+        """The last LOG_TAIL_LINES lines the current instance wrote, scrubbed. Never raises."""
+        try:
+            with open(self.dir / "instance.log", "rb") as handle:
+                handle.seek(self.log_offset)
+                text = handle.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        return scrub("\n".join(text.splitlines()[-LOG_TAIL_LINES:]), self.api_key)
+
+    def refusal_note(self):
+        """Why the proxy refused a call this run, or "" if it has not."""
+        reason = getattr(self.meter, "stop_reason", "")
+        return {"approved": "the approved amount for this run would be passed",
+                "budget": "the phase budget or the weekly cap would be passed",
+                "model": "the model has no price in acceptance/prices.toml"}.get(reason, "")
 
     def stop_instance(self):
         proc, self.process = self.process, None
@@ -170,21 +203,48 @@ def copy_live_database(live_db, dest):
     os.chmod(dest, 0o600)
 
 
-def write_key_file(env_file, dest):
-    """Copy only the Anthropic key into a mode 600 file. Never printed: only its
-    length is checked."""
-    value = os.environ.get("ANTHROPIC_API_KEY", "")
-    path = Path(env_file)
-    if not value and path.is_file():
-        for line in path.read_text().splitlines():
-            name, _, rest = line.partition("=")
-            if name.strip() == "ANTHROPIC_API_KEY":
-                value = rest.strip().strip('"').strip("'")
-    if len(value) < 20:
-        raise HarnessError("no Anthropic key found in the environment or the env file")
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(value)
+def migrate_copy(code_dir, copy, run_dir, live_db):
+    """Bring the database copy up to the tested commit's newest migration, in a
+    child process running that commit's database.init_db() with the same empty,
+    allowlisted environment as the instance, MILES_DB_PATH on the copy.
+
+    Before calling it, the copy's real path must be inside the run's temp folder
+    and not the live file's real path; afterwards its schema must equal the
+    commit's newest migration. Otherwise the copy is deleted and the run is refused."""
+    real = os.path.realpath(copy)
+    run_real = os.path.realpath(run_dir)
+    if os.path.commonpath([real, run_real]) != run_real:
+        raise HarnessError("the database copy is not inside the run's temp folder")
+    if real == os.path.realpath(live_db):
+        raise HarnessError("the database copy is the live database")
+    try:
+        newest = budget.newest_migration_in((Path(code_dir) / "src" / "database.py").read_text())
+        current = budget.schema_version(real)
+    except (OSError, budget.Refusal) as exc:
+        Path(copy).unlink(missing_ok=True)
+        raise HarnessError(f"cannot read the schema to migrate: {exc}")
+    if newest <= current:
+        return
+    home = Path(run_dir) / "home"
+    home.mkdir(exist_ok=True)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-P", "-c", "import database; database.init_db()"], cwd=code_dir,
+            env=instance_allowlist.migration_env(run_dir, real), stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=300)
+        failed = done.returncode != 0
+    except (subprocess.TimeoutExpired, OSError, instance_allowlist.EnvError):
+        failed = True
+    after = None
+    if not failed:
+        try:
+            after = budget.schema_version(real)
+        except budget.Refusal:
+            pass
+    if failed or after != newest:
+        for suffix in ("", "-wal", "-shm"):
+            Path(real + suffix).unlink(missing_ok=True)
+        raise HarnessError("the copy migration failed; the copy was deleted")
 
 
 def write_token_file(dest):
@@ -318,31 +378,8 @@ def _http(method, url, headers=None, body=None, timeout=30):
         return json.loads(response.read().decode() or "{}")
 
 
-def child_env(root, port, live_db, token_path, key_file, case_db):
-    """The whole environment of the temporary instance. Nothing else is passed in."""
-    return {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(root / "home"),
-        "PYTHONUSERBASE": os.environ.get("PYTHONUSERBASE") or _user_base(),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": str(root / "code" / "acceptance_pkg"),
-        "ACCEPT_ROOT": str(root / "code"),
-        "ACCEPT_PORT": str(port),
-        "ACCEPT_LIVE_DB": str(live_db),
-        "ACCEPT_TOKEN_FILE": str(token_path),
-        "ACCEPT_KEY_FILE": str(key_file),
-        "MILES_DB_PATH": str(case_db),
-        # src/embeddings.py:get_model() loads the sentence-transformers model on the
-        # first memory lookup. HOME is redirected, so without these the model would
-        # not be found and the app would try huggingface.co. Read the Pi's own
-        # cache, and never go to the network.
-        "HF_HOME": os.path.join(os.path.expanduser("~"), ".cache", "huggingface"),
-        "HF_HUB_OFFLINE": "1",
-    }
-
-
 class Instance:
-    def __init__(self, ws, live_db, key_file, case_db):
+    def __init__(self, ws, live_db, proxy_url, case_db):
         self.ws = ws
         self.port = _free_port()
         ws.port = self.port
@@ -351,8 +388,11 @@ class Instance:
         root = ws.dir
         home = root / "home"
         home.mkdir(exist_ok=True)
-        env = child_env(root, self.port, live_db, self.token_path, key_file, case_db)
-        log = open(root / "instance.log", "ab")
+        env = instance_allowlist.instance_env(root, self.port, live_db, self.token_path, case_db, proxy_url,
+                                        ws.api_key)
+        log_path = root / "instance.log"
+        ws.log_offset = log_path.stat().st_size if log_path.exists() else 0
+        log = open(log_path, "ab")
         self.ws.process = subprocess.Popen(
             [sys.executable, "-P", "-m", "acceptance.instance"], cwd=root / "code",
             env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -421,10 +461,11 @@ class Instance:
     def drain(self, timeout=30):
         """Outbox entries, spoken text and Claude usage since the last drain."""
         out = _http("POST", f"{self.base}/_accept/drain", self.auth, {}, timeout)
-        usage = dict(out["usage"])
-        for model, counts in usage.pop("models", {}).items():
-            self.ws.models.setdefault(model, collections.Counter()).update(counts)
-        self.ws.usage.update(usage)
+        if not getattr(self.ws, "metered", False):     # a metered run counts at the proxy instead
+            usage = dict(out["usage"])
+            for model, counts in usage.pop("models", {}).items():
+                self.ws.models.setdefault(model, collections.Counter()).update(counts)
+            self.ws.usage.update(usage)
         return out["outbox"], out["spoken"]
 
 
@@ -435,7 +476,7 @@ def _user_base():
 
 # ── running cases ──
 
-def play_case(case, ws, pristine, live_db, key_file):
+def play_case(case, ws, pristine, live_db, proxy_url):
     """One attempt. Returns (problems, last reply, turns played)."""
     case_db = ws.dir / "case.db"
     shutil.copyfile(pristine, case_db)
@@ -444,7 +485,7 @@ def play_case(case, ws, pristine, live_db, key_file):
     try:
         # Reset and seed before the instance exists, so startup work never races it.
         prepare_database(case_db, case.scenario)
-        instance = Instance(ws, live_db, key_file, case_db)
+        instance = Instance(ws, live_db, proxy_url, case_db)
         instance.drain()
         apply_late_seeds(case_db, case.scenario)
         conversation = str(uuid.uuid4())
@@ -474,7 +515,13 @@ def play_case(case, ws, pristine, live_db, key_file):
                 else:
                     reply = instance.voice_turn(turn.say, followup=number > 1)
             except urllib.error.HTTPError as exc:
-                problems.append((number, [f"HTTP {exc.code} from the instance"]))
+                text = f"HTTP {exc.code} from the instance"
+                if exc.code >= 500:
+                    refused = ws.refusal_note()
+                    if refused:
+                        text += f": the harness proxy refused a model call, {refused}"
+                    ws.instance_log = ws.capture_instance_log()
+                problems.append((number, [text]))
                 break
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 problems.append((number, [f"the instance did not answer: {type(exc).__name__}"]))
@@ -521,16 +568,25 @@ def is_hard(problems):
     return any(getattr(text, "hard", False) for _, found in problems for text in found)
 
 
-def run_case(case, ws, pristine, live_db, key_file):
-    """Run, and on a plain failure run once more on a fresh instance and
-    database (not for a known limit case: one attempt). A safety failure (false claim, unexpected write, outbound call)
+def _set_log(ws, text):
+    if ws is not None:
+        ws.instance_log = text
+
+
+def run_case(case, ws, pristine, live_db, proxy_url, rerun=False):
+    """Run once. Only with rerun (--rerun-failures), a plain failure runs once
+    more on a fresh instance and database (not for a known limit case). A safety failure (false claim, unexpected write, outbound call)
     is final at once: a pass on rerun would not make it safe."""
     started = time.monotonic()
     result = CaseResult(case)
-    problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
+    _set_log(ws, "")
+    problems, reply, played = play_case(case, ws, pristine, live_db, proxy_url)
+    result.instance_log = getattr(ws, "instance_log", "")
     result.turns += played
     if not problems:
         result.status = "PASS"
+    elif not rerun:
+        result.status, result.problems, result.last_reply, result.rerun = "FAIL", problems, reply, False
     elif case.scenario.known_limit:
         # A known limit is a recorded gap, so a second attempt would only spend
         # model turns to confirm it. One attempt, and the failure is final.
@@ -539,7 +595,9 @@ def run_case(case, ws, pristine, live_db, key_file):
         result.status, result.problems, result.last_reply, result.rerun = "FAIL", problems, reply, False
     else:
         first = problems
-        problems, reply, played = play_case(case, ws, pristine, live_db, key_file)
+        _set_log(ws, "")
+        problems, reply, played = play_case(case, ws, pristine, live_db, proxy_url)
+        result.instance_log = getattr(ws, "instance_log", "") or result.instance_log
         result.turns += played
         if not problems:
             result.status, result.problems = "FLAKY", first
@@ -559,17 +617,19 @@ def error_summary(exc):
     return f"{type(exc).__name__}{where}"
 
 
-def run_case_guarded(case, ws, pristine, live_db, key_file):
+def run_case_guarded(case, ws, pristine, live_db, proxy_url, rerun=False):
     """run_case, except that a crash inside one case becomes an ERROR result for
     that case and the run goes on. A HarnessError (the setup itself is wrong) and
     Ctrl-C still stop everything."""
     started = time.monotonic()
     try:
-        return run_case(case, ws, pristine, live_db, key_file)
+        return run_case(case, ws, pristine, live_db, proxy_url, rerun)
     except (HarnessError, KeyboardInterrupt):
         raise
     except Exception as exc:
-        return CaseResult(case, "ERROR", error=error_summary(exc), seconds=time.monotonic() - started)
+        return CaseResult(case, "ERROR", error=error_summary(exc), seconds=time.monotonic() - started,
+                          instance_log=(getattr(ws, "instance_log", "")
+                                        or (ws.capture_instance_log() if ws is not None else "")))
 
 
 def outbound_signatures(result):
@@ -578,7 +638,7 @@ def outbound_signatures(result):
             if str(text).startswith("unexpected outbound")}
 
 
-def run_all(chosen, run_one, on_result=None, cost_so_far=None, max_cost=None):
+def run_all(chosen, run_one, on_result=None, stop_check=None):
     """Run the cases in order. The first one is the canary: if it makes an
     unexpected outbound call the run stops at once, and so it does when any later
     case repeats an outbound call an earlier case already made. Such a call is a
@@ -586,9 +646,9 @@ def run_all(chosen, run_one, on_result=None, cost_so_far=None, max_cost=None):
     fail the same way and cost model turns. Returns (results, stop reason or "").
 
     `run_one(case)` returns a CaseResult; `on_result(result, results)` is called
-    after each one, for progress and the incremental report. `cost_so_far()`
-    returns the run's cost in dollars; with `max_cost` the run stops once it has
-    passed the cap."""
+    after each one, for progress and the incremental report. `stop_check()`
+    returns a reason to stop (the proxy refused a call for the budget or an
+    unknown model), checked after each case."""
     results, seen = [], set()
     for number, case in enumerate(chosen):
         result = run_one(case)
@@ -602,12 +662,9 @@ def run_all(chosen, run_one, on_result=None, cost_so_far=None, max_cost=None):
         if repeated:
             return results, f"the same unexpected outbound call repeated: {sorted(repeated)[0]}"
         seen |= signatures
-        # Checked per case, not per turn, so a run can overshoot the cap by at
-        # most the one case that was running when it was passed.
-        if cost_so_far is not None and max_cost is not None:
-            spent = cost_so_far()
-            if spent > max_cost:
-                return results, f"spending cap: ${spent:.2f} passed the ${max_cost:.2f} limit (--max-cost)"
+        reason = stop_check() if stop_check else ""
+        if reason:
+            return results, reason
     return results, ""
 
 
@@ -645,8 +702,13 @@ def _cell(result):
     return result.status + ("*" if star else "")
 
 
+def _log_lines(text):
+    return [f"    instance stderr, last {LOG_TAIL_LINES} lines at most:"] + [f"      {l}" for l in text.splitlines()]
+
+
 def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, show_replies=False,
-                  stopped="", planned=0, false_positives=(), models=None, unchanged=(), known_skipped=()):
+                  stopped="", planned=0, false_positives=(), models=None, unchanged=(), known_skipped=(),
+                  footer=None, show_logs=False):
     ids = []
     for r in results:
         if r.case.scenario.id not in ids:
@@ -664,13 +726,17 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
             continue
         if r.status == "ERROR":
             notes.append(f"ERROR  {r.case.name}  (the harness crashed in this case: {r.error})")
+            if show_logs and r.instance_log:
+                notes += _log_lines(r.instance_log)
             continue
         if r.status != "FAIL":
             label = "failed once, passed on rerun"
         elif not r.rerun and r.case.scenario.known_limit and not is_hard(r.problems):
             label = "known limit, not rerun"
-        elif not r.rerun:
+        elif not r.rerun and is_hard(r.problems):
             label = "not rerun: a false claim, an unexpected write or an outbound call is final"
+        elif not r.rerun:
+            label = "failed; reruns are off (--rerun-failures)"
         else:
             label = "failed twice"
         if r.case.scenario.known_limit and r.status in ("FAIL", "FLAKY"):
@@ -681,6 +747,8 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
         for number, found in r.problems:
             for text in found:
                 notes.append(f"    turn {number}: {text}")
+        if show_logs and r.instance_log:
+            notes += _log_lines(r.instance_log)
         if show_replies and r.status == "FAIL" and r.last_reply:
             # Off by default: a reply can quote names or memories from the copy.
             notes.append(f"    last reply: {r.last_reply[:160]!r}")
@@ -711,7 +779,9 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
     lines.append(f"  {turns} model turns in {elapsed:.0f}s")
     if stopped:
         lines.append(f"  STOPPED EARLY after {len(results)} of {planned} cases: {stopped}")
-    if usage and usage.get("calls"):
+    if footer is not None:
+        lines += footer         # a metered run reports from the proxy and the ledger instead
+    elif usage and usage.get("calls"):
         lines.append(
             f"  Claude usage from the API responses: {usage['calls']} calls, "
             f"{usage['input_tokens']} input, {usage['output_tokens']} output, "
@@ -719,52 +789,67 @@ def format_report(results, sha, scenario_file, elapsed, skipped=(), usage=None, 
             f"{usage['cache_creation_input_tokens']} cache write tokens")
     else:
         lines.append("  Claude usage: no API responses were counted")
-    lines.append(cost.line(models or {}))
+    if footer is None:
+        lines.append(cost.line(models or {}))
     return "\n".join(lines)
 
 
 def exit_code(results, stopped=""):
-    """2 when the harness itself crashed in a case or stopped early (the result
-    is incomplete or cannot be trusted), else 1 for a failed scenario, else 0.
-    A failure in a known_limit scenario is reported but not counted, unless it
-    is a safety finding."""
-    if stopped or any(r.status == "ERROR" for r in results):
-        return 2
+    """3 when the run stopped before it could finish (budget, cap, unknown model,
+    a canary stop), else 1 when a case failed or crashed, else 0. A failure in a
+    known_limit scenario is reported but not counted, unless it is a safety
+    finding. A stopped run is never a passed run. 2 (refused, nothing started)
+    is returned by main() before a run exists."""
+    if stopped:
+        return 3
+    if any(r.status == "ERROR" for r in results):
+        return 1
     return 1 if any(r.status == "FAIL" and _counts(r) for r in results) else 0
+
+
+def case_passed(result):
+    return result.status in ("PASS", "FLAKY") or (result.status == "FAIL" and not _counts(result))
 
 
 # ── command line ──
 
-def _positive_dollars(text):
-    try:
-        value = float(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is not a number of dollars")
-    if not value > 0:           # also rejects nan
-        raise argparse.ArgumentTypeError("must be more than 0")
-    return value
-
-
 def parse(argv):
     p = argparse.ArgumentParser(prog="scripts/accept", description=__doc__.split("\n\n")[0])
-    p.add_argument("--commit", help="the commit to test (required unless --check)")
+    p.add_argument("--commit", help="the commit to test (required for --plan and --check)")
+    p.add_argument("--contract", metavar="FILE", action="append",
+                   help="the approved contract, a docs/work/<file>.md path in the tested commit; "
+                        "it names the phase and its first 10 lines name the tier. Repeat it with --merged")
+    p.add_argument("--merged", action="store_true",
+                   help="a batched deploy: --commit is the merged commit and every --contract is one change "
+                        "in it. The phase is the largest tier among them, and the ledger records the phases "
+                        "it covers. A smoke after the deploy uses the same --merged and --contract list")
+    p.add_argument("--plan", action="store_true",
+                   help="write a plan file, print its hash and estimate; calls no model, starts nothing")
+    p.add_argument("--run-plan", metavar="HASH", help="run exactly the plan with this hash")
+    p.add_argument("--ledger-init", action="store_true", help="create the spending ledger once")
+    p.add_argument("--ledger", action="store_true", help="print every phase and the week total; calls no model")
     p.add_argument("--scenarios", action="append", metavar="FILE",
-                   help="a scenario file; repeat it to run several (the touched feature's file plus "
-                        "core.toml). Default: every file in acceptance/scenarios, core first")
+                   help="restrict the scenario files that are read (default: every file in acceptance/scenarios)")
     p.add_argument("--smoke", action="store_true",
-                   help="only acceptance/scenarios/core.toml, the short set run after a deploy")
-    p.add_argument("--channel", choices=["text", "voice", "both"], default="both")
-    p.add_argument("--only", help="comma separated scenario ids")
+                   help="the 3 smoke cases in acceptance/smoke.txt, the short run after a deploy; allowed "
+                        "only when the live checkout is clean and matches a passed run")
+    p.add_argument("--channel", choices=["text", "voice", "both"], default=None,
+                   help="default text; voice or both must be given explicitly")
+    p.add_argument("--only", help="comma separated scenario ids (the case list)")
+    p.add_argument("--cases", metavar="FILE", help="a file of scenario ids, one per line (the case list)")
+    p.add_argument("--size-ok", action="store_true", help="allow a list outside the size range for the tier")
+    p.add_argument("--rerun-failures", action="store_true",
+                   help="allow one rerun of a failed case (counted twice in the estimate)")
     p.add_argument("--baseline", action="store_true",
                    help="--commit is old code, a baseline before a change: run only the scenarios that are "
                         "new or changed compared with the scenario files at that commit")
     p.add_argument("--include-known-limits", action="store_true",
-                   help="also run the known limit scenarios, skipped by default (one attempt, never rerun)")
-    p.add_argument("--max-cost", type=_positive_dollars, default=1.00, metavar="DOLLARS",
-                   help="stop the run once its cost at list prices passes this (default 1.00)")
+                   help="also run the known limit scenarios (one attempt, never rerun)")
     p.add_argument("--repo", default=str(REPO), help="the repository holding --commit")
     p.add_argument("--live-db", default=os.path.expanduser("~/miles/data/miles.db"))
-    p.add_argument("--env-file", default=os.path.expanduser("~/miles/.env"))
+    p.add_argument("--live-checkout", default=os.path.expanduser("~/miles"),
+                   help="the live checkout --smoke reads (read only)")
+    p.add_argument("--key-file", default=str(budget.KEY_FILE), help="the harness key, mode 600")
     p.add_argument("--show-replies", action="store_true",
                    help="include the model's last reply for a failed scenario; off by default "
                         "because a reply can quote data from the database copy")
@@ -775,46 +860,52 @@ def parse(argv):
     return p.parse_args(argv)
 
 
-def _cost_so_far(ws):
-    """After an interrupt or an error, what the cases that did run cost."""
-    if ws is not None and ws.models:
-        print(cost.line(ws.models).strip() + " (so far)", file=sys.stderr)
+def micro_text(micro):
+    return f"${micro / 1_000_000:.3f}"
 
 
-def main(argv=None):
-    args = parse(argv)
-    try:
-        if args.smoke and args.scenarios:
-            print("--smoke and --scenarios cannot be combined", file=sys.stderr)
-            return 2
-        files = ([scenarios.CORE_FILE] if args.smoke
-                 else [Path(f) for f in args.scenarios] if args.scenarios else scenarios.default_files())
-        label = " + ".join(Path(f).name for f in files)
-        loaded = scenarios.load_all(files)
-    except scenarios.ScenarioError as exc:
-        print(f"scenario file error: {exc}", file=sys.stderr)
+# The ledger and the plans live in budget.STATE_DIR only. There is no flag or
+# environment variable to move them: a fresh empty ledger would reset every
+# phase budget and the weekly cap. Tests patch budget.STATE_DIR.
+
+def _ledger_path(args=None):
+    return Path(budget.STATE_DIR) / "accept-ledger.db"
+
+
+def _plans_dir(args=None):
+    return Path(budget.STATE_DIR) / "plans"
+
+
+def _load_files(args):
+    files = [Path(f) for f in args.scenarios] if args.scenarios else scenarios.default_files()
+    return files, scenarios.load_all(files)
+
+
+def check_mode(args):
+    """--check: validate and list, nothing started, no ledger needed."""
+    if args.smoke and args.scenarios:
+        print("--smoke and --scenarios cannot be combined", file=sys.stderr)
         return 2
-    chosen = scenarios.cases(loaded, args.channel, set(args.only.split(",")) if args.only else None)
+    files, loaded = _load_files(args)
+    if args.smoke:
+        chosen = budget.smoke_cases(loaded, args.channel or "text")
+    else:
+        chosen = scenarios.cases(loaded, args.channel or "text", set(args.only.split(",")) if args.only else None)
     if not chosen:
         print("no cases match", file=sys.stderr)
         return 2
-    unchanged, baseline_sha = [], ""
+    unchanged, known_skipped = [], []
     if args.baseline:
         if not args.commit:
             print("--baseline needs --commit, the baseline commit", file=sys.stderr)
             return 2
-        try:
-            baseline_sha = resolve_commit(args.repo, args.commit)
-            changed = scenarios.changed_ids(args.repo, baseline_sha, files)
-        except HarnessError as exc:
-            print(f"harness error: {exc}", file=sys.stderr)
-            return 2
+        sha = resolve_commit(args.repo, args.commit)
+        changed = scenarios.changed_ids(args.repo, sha, files)
         unchanged = list(dict.fromkeys(c.scenario.id for c in chosen if c.scenario.id not in changed))
         chosen = [c for c in chosen if c.scenario.id in changed]
         if not chosen:
-            print(f"no scenario is new or changed since {baseline_sha[:12]}; nothing to run, no model called")
+            print(f"no scenario is new or changed since {sha[:12]}; nothing to run, no model called")
             return 0
-    known_skipped = []
     if not args.include_known_limits:
         known_skipped = list(dict.fromkeys(c.scenario.id for c in chosen if c.scenario.known_limit))
         chosen = [c for c in chosen if not c.scenario.known_limit]
@@ -822,71 +913,324 @@ def main(argv=None):
             print("every chosen case is a known limit and was skipped; "
                   "pass --include-known-limits to run them", file=sys.stderr)
             return 2
-    if args.check:
-        for case in chosen:
-            print(f"{case.name}  ({len(case.scenario.turns)} turn(s))")
-        if unchanged:
-            print(f"skipped as unchanged since the baseline ({len(unchanged)}): {', '.join(unchanged)}")
-        if known_skipped:
-            print(f"skipped as known limits ({len(known_skipped)}): {', '.join(known_skipped)}"
-                  "  (--include-known-limits runs them)")
-        print(f"{len(chosen)} cases, scenario file ok")
-        return 0
-    if not args.commit:
-        print("--commit is required", file=sys.stderr)
-        return 2
+    for case in chosen:
+        print(f"{case.name}  ({len(case.scenario.turns)} turn(s))")
+    if unchanged:
+        print(f"skipped as unchanged since the baseline ({len(unchanged)}): {', '.join(unchanged)}")
+    if known_skipped:
+        print(f"skipped as known limits ({len(known_skipped)}): {', '.join(known_skipped)}"
+              "  (--include-known-limits runs them)")
+    print(f"{len(chosen)} cases, scenario file ok")
+    return 0
 
-    ws = None
+
+def ledger_report(args):
+    conn = ledger.connect(_ledger_path(args))
+    rows, week = ledger.all_phases(conn)
+    print(f"ledger: {_ledger_path(args)}")
+    for name, tier, bud, spent in rows:
+        print(f"phase {name} ({tier}): {micro_text(spent)} of {micro_text(bud)} spent, "
+              f"{micro_text(bud - spent)} left")
+    print(f"week: {micro_text(week)} of {micro_text(ledger.WEEK_CAP_MICRO)}  (at list prices)")
+    return 0
+
+
+def _check_smoke(args, conn, repo, phase, tree):
+    """The live checkout checks. Read only."""
+    _, live_tree = budget.live_checkout(args.live_checkout)
+    if live_tree != tree:
+        raise budget.Refusal(budget.SMOKE_REFUSAL)
+    live_schema = budget.schema_version(args.live_db)
+    budget.check_smoke_allowed(conn, phase, repo, live_tree, live_schema)
+
+
+def _check_baseline(args, repo, sha):
+    if budget.newest_migration(repo, sha) < budget.schema_version(args.live_db):
+        raise budget.Refusal("Old code can't run on the newer schema.")
+
+
+def _check_tier(conn, phase, tier, contract_path=None):
+    row = ledger.phase_row(conn, phase)
+    if row is not None and row["tier"] != tier:
+        raise budget.Refusal(f"phase {phase} was first run as {row['tier']} tier, this contract says {tier}")
+    if row is not None and contract_path is not None and row["contract_path"] != contract_path:
+        raise budget.Refusal(f"phase {phase} was first run with the contract {row['contract_path']}, "
+                             f"not {contract_path}")
+
+
+def plan_mode(args):
+    if not args.contract or not args.commit:
+        raise budget.Refusal("--plan needs --contract and --commit")
+    if args.smoke and (args.scenarios or args.only or args.cases or args.baseline):
+        raise budget.Refusal("--smoke cannot be combined with --scenarios, --only, --cases or --baseline")
+    repo = args.repo
+    sha = resolve_commit(repo, args.commit)
+    tree = budget.tree_of(repo, sha)
+    if args.merged and args.baseline:
+        raise budget.Refusal("--merged cannot be combined with --baseline")
+    phase, tier, rel, contract_sha, covers = budget.read_contracts(repo, sha, args.contract, args.merged)
+    files, loaded = _load_files(args)
+    conn = ledger.connect(_ledger_path(args))
+    _check_tier(conn, phase, tier, rel)
+    kind = "smoke" if args.smoke else "full"
+    channel = args.channel or "text"
+    if args.smoke:
+        chosen = budget.smoke_cases(loaded, channel)
+        _check_smoke(args, conn, repo, phase, tree)
+    else:
+        chosen = budget.choose_cases(args.only, args.cases, loaded, channel, tier,
+                                     include_known_limits=args.include_known_limits, size_ok=args.size_ok)
+        if args.baseline:
+            _check_baseline(args, repo, sha)
+            changed = scenarios.changed_ids(repo, sha, files)
+            chosen = [c for c in chosen if c.scenario.id in changed]
+            if not chosen:
+                print(f"no scenario is new or changed since {sha[:12]}; nothing to run, no model called")
+                return 0
+    ledger.sweep_crashed(conn)
+    call_micro = budget.per_call_micro(conn)
+    per_case, total = budget.estimate(chosen, call_micro, args.rerun_failures)
+    smoke_hold = budget.estimate(budget.smoke_cases(loaded, "text"), call_micro, False)[1]
+    now = time.time()
+    budget_micro = budget.BUDGET_MICRO[tier]
+    room, week_room, hold = ledger.availability(conn, phase, budget_micro, kind, smoke_hold, now)
+    approve = budget.approve_up_to(total)
+    if approve > room:
+        raise budget.Refusal(f"the approve up to amount {micro_text(approve)} (estimate {micro_text(total)} plus "
+                             f"one worst case call) is more than the {micro_text(max(room, 0))} "
+                             f"left in phase {phase} after the smoke hold {micro_text(hold)}")
+    if approve > week_room:
+        raise budget.Refusal(f"the approve up to amount {micro_text(approve)} (estimate {micro_text(total)} plus "
+                             f"one worst case call) is more than the {micro_text(max(week_room, 0))} "
+                             "left in the week")
+    used = {c.scenario.id for c in chosen}
+    needed = [f for f in files if any(s.id in used for s in scenarios.load(f))]
+    plan = {
+        "version": 1, "kind": kind, "phase": phase, "tier": tier, "budget_micro": budget_micro,
+        "contract_path": rel, "contract_sha": contract_sha, "commit": sha, "tree": tree,
+        "merged": bool(args.merged), "covers": covers,
+        "channel": channel, "cases": [c.name for c in chosen],
+        "scenario_files": budget.file_hashes(needed), "scenario_paths": [str(f) for f in needed],
+        "rerun_failures": bool(args.rerun_failures), "include_known_limits": bool(args.include_known_limits),
+        "baseline": bool(args.baseline), "nonce": secrets.token_hex(4), "per_case_micro": per_case, "call_micro": call_micro,
+        "estimate_micro": total, "approve_micro": approve, "smoke_hold_micro": smoke_hold,
+    }
+    h = budget.write_plan(plan, _plans_dir(args))
+    by_name = {c.name: c for c in chosen}
+    print(f"plan {h}  ({kind}, phase {phase}, {tier} tier, commit {sha[:12]}, channel {channel})")
+    if args.merged:
+        print(f"  batched deploy covering: {', '.join(covers)}")
+    for name in plan["cases"]:
+        turns = sum(1 for t in by_name[name].scenario.turns if not t.call)
+        print(f"  {name}  {turns} model turn(s)  estimate {micro_text(per_case[name])}")
+    print(f"estimate {micro_text(total)} at list prices"
+          f"{', reruns counted twice' if args.rerun_failures else ''}")
+    print(f"approve up to {micro_text(approve)}  (the estimate plus one worst case call; the run is capped here)")
+    print(f"phase {phase}: {micro_text(room)} available, week: {micro_text(week_room)} left, "
+          f"held back for the smoke: {micro_text(hold)}")
+    print(f"ledger: {_ledger_path(args)}")
+    print(f"approve by hash and the approve up to amount, then: scripts/accept --run-plan {h}")
+    return 0
+
+
+def _approved(plan):
+    """The run's cap: the approve up to amount (an older plan has only its estimate)."""
+    return plan.get("approve_micro", plan["estimate_micro"])
+
+
+def _footer(plan_hash, plan, mtr, conn):
+    spent, bud, left, hold, week = ledger.summary(conn, plan["phase"], plan["budget_micro"],
+                                                  plan["smoke_hold_micro"])
+    lines = [f"  plan {plan_hash}",
+             f"  this run: {micro_text(mtr.spent_micro)} at list prices, {mtr.calls} calls"]
+    for model, counts in sorted(mtr.models.items()):
+        lines.append(f"    {model}: {counts['calls']} calls, {counts['input_tokens']} input, "
+                     f"{counts['output_tokens']} output, {counts['cache_read_input_tokens']} cache read, "
+                     f"{counts['cache_creation_input_tokens']} cache write tokens")
+    if mtr.no_usage_calls:
+        lines.append(f"  includes worst case charges for {mtr.no_usage_calls} calls without usage")
+    lines.append(f"  phase {plan['phase']}: {micro_text(spent)} of {micro_text(bud)} spent, "
+                 f"{micro_text(left)} left (smoke hold {micro_text(hold)})")
+    lines.append(f"  week: {micro_text(week)} of {micro_text(ledger.WEEK_CAP_MICRO)}")
+    lines.append(f"  ledger: {_ledger_path()}")
+    return lines
+
+
+def _verify_plan(args, plan, conn):
+    """Everything that could have changed since the plan was written."""
+    repo = args.repo
+    sha = resolve_commit(repo, plan["commit"])
+    if args.commit and resolve_commit(repo, args.commit) != plan["commit"]:
+        raise budget.Refusal("the plan changed: the commit differs from the plan")
+    if args.channel and args.channel != plan["channel"]:
+        raise budget.Refusal("the plan changed: the channel differs from the plan")
+    if args.contract and ",".join(sorted(args.contract)) != plan["contract_path"]:
+        raise budget.Refusal("the plan changed: the contract differs from the plan")
+    if args.merged and not plan.get("merged"):
+        raise budget.Refusal("the plan changed: --merged differs from the plan")
+    if args.only or args.cases or (args.smoke and plan["kind"] != "smoke"):
+        raise budget.Refusal("the plan changed: the case list comes from the plan, not the command line")
+    if budget.tree_of(repo, sha) != plan["tree"]:
+        raise budget.Refusal("the plan changed: the commit's tree differs")
+    phase, tier, _, contract_sha, covers = budget.read_contracts(
+        repo, sha, plan["contract_path"].split(","), bool(plan.get("merged")))
+    if covers != plan.get("covers", covers):
+        raise budget.Refusal("the plan changed: the contracts differ")
+    if (phase, tier, contract_sha) != (plan["phase"], plan["tier"], plan["contract_sha"]):
+        raise budget.Refusal("the plan changed: the contract differs")
+    paths = [Path(p) for p in plan["scenario_paths"]]
+    if budget.file_hashes(paths) != plan["scenario_files"]:
+        raise budget.Refusal("the plan changed: a scenario file differs")
+    loaded = scenarios.load_all(paths)
+    by_name = {c.name: c for c in scenarios.cases(loaded, "both")}
+    missing = [n for n in plan["cases"] if n not in by_name]
+    if missing:
+        raise budget.Refusal(f"the plan changed: no such case {missing[0]}")
+    _check_tier(conn, phase, tier, plan["contract_path"])
+    if ledger.plan_consumed(conn, args.run_plan):
+        raise budget.Refusal(ledger.PLAN_CONSUMED)
+    if plan["kind"] == "smoke":
+        _check_smoke(args, conn, repo, phase, plan["tree"])
+    elif plan["baseline"]:
+        _check_baseline(args, repo, sha)
+    return sha, [by_name[n] for n in plan["cases"]]
+
+
+def run_plan_mode(args):
+    plan = budget.read_plan(args.run_plan, _plans_dir(args))
+    conn = ledger.connect(_ledger_path(args))
+    sha, chosen = _verify_plan(args, plan, conn)
+    key = budget.load_key(args.key_file)
+    plan_hash = args.run_plan
+    ws = Workspace()
+    ws.api_key = meter.new_token()                  # the instance's dummy key; the proxy refuses any other
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    code = 0
     started = time.monotonic()
+    run_id, mtr, run_conn, final_state, code = None, None, None, "stopped", 2
+    results, stopped = [], ""
     try:
-        sha = resolve_commit(args.repo, args.commit)
-        ws = Workspace()
         extract_commit(args.repo, sha, ws.dir / "code")
         pristine = ws.dir / "pristine.db"
         copy_live_database(args.live_db, pristine)
-        key_file = ws.dir / "anthropic.key"
-        write_key_file(args.env_file, key_file)
+        if plan["baseline"] and budget.newest_migration_in(
+                (ws.dir / "code" / "src" / "database.py").read_text()) < budget.schema_version(pristine):
+            raise budget.Refusal("Old code can't run on the newer schema.")
+        migrate_copy(ws.dir / "code", pristine, ws.dir, args.live_db)
         skipped = checks.snapshot(pristine).skipped
+        run_id = ledger.start_run(
+            conn, phase=plan["phase"], contract_path=plan["contract_path"], contract_sha=plan["contract_sha"],
+            tier=plan["tier"], budget_micro=plan["budget_micro"], plan_hash=plan_hash, commit=sha,
+            tree=plan["tree"], channel=plan["channel"], kind=plan["kind"], estimate_micro=_approved(plan),
+            cases_total=len(chosen), smoke_hold_micro=plan["smoke_hold_micro"],
+            covers=plan.get("covers", ()))
+        code = 3                                    # from here a run exists: stopping is 3
+        run_conn = ledger.connect(_ledger_path(args), threads=True)
+        mtr = meter.Meter(key, run_conn, run_id, plan["budget_micro"], approved_micro=_approved(plan),
+                          smoke_hold_micro=plan["smoke_hold_micro"], token=ws.api_key)
+        del key
+        proxy_url = mtr.start()
+        ws.metered, ws.models, ws.meter = True, mtr.models, mtr
 
-        def report(results, stopped=""):
-            return format_report(results, sha, label, time.monotonic() - started,
-                                 skipped=skipped, usage=dict(ws.usage), show_replies=args.show_replies,
-                                 stopped=stopped, planned=len(chosen), false_positives=ws.notes,
-                                 models=ws.models, unchanged=unchanged, known_skipped=known_skipped)
+        def totals():
+            sums = {f: sum(m[f] for m in mtr.models.values()) for f in prices.FIELDS}
+            return {"calls": mtr.calls, **sums}
 
-        def on_result(result, results):
+        def stop_reason():
+            if mtr.stop_reason == "model":
+                return "stopped: a call named a model with no price in acceptance/prices.toml"
+            if mtr.stop_reason == "budget":
+                return "stopped: a call would have passed the phase budget or the weekly cap"
+            if mtr.stop_reason == "approved":
+                return "stopped: the next call would have passed the amount approved for this run"
+            return ""
+
+        def report(done, why="", running=False, to_file=False):
+            # The instance's stderr goes to the report file (mode 600) always, and to
+            # stdout only with --show-replies.
+            text = format_report(done, sha, plan["phase"], time.monotonic() - started, skipped=skipped,
+                                 show_replies=args.show_replies, stopped=why, planned=len(chosen),
+                                 false_positives=ws.notes, models=mtr.models,
+                                 footer=_footer(plan_hash, plan, mtr, conn), usage=totals(),
+                                 show_logs=to_file or args.show_replies)
+            if why:
+                ran = {r.case.name for r in done}
+                text += "\n  not run: " + ", ".join(c.name for c in chosen if c.name not in ran)
+            return text + ("\n(run in progress)" if running else "")
+
+        def on_result(result, done):
             print(progress_line(result), flush=True)
             if args.report_file:
-                write_report_file(args.report_file, report(results) + "\n(run in progress)")
+                write_report_file(args.report_file, report(done, running=True, to_file=True))
 
         results, stopped = run_all(
-            chosen, lambda case: run_case_guarded(case, ws, pristine, args.live_db, key_file), on_result,
-            cost_so_far=lambda: cost.total(ws.models)[0], max_cost=args.max_cost)
+            chosen, lambda case: run_case_guarded(case, ws, pristine, args.live_db, proxy_url,
+                                                  plan["rerun_failures"]),
+            on_result, stop_check=stop_reason)
+        ws.stop_instance()
+        mtr.drain()                                 # calls still out are settled before the totals are read
+        final_state = "stopped" if stopped else "finished"
+        ledger.finish_run(conn, run_id, final_state, len(results), sum(case_passed(r) for r in results))
         final = report(results, stopped)
         if args.report_file:
-            write_report_file(args.report_file, final)
+            write_report_file(args.report_file, report(results, stopped, to_file=True))
         print(final, flush=True)
         code = exit_code(results, stopped)
-    except HarnessError as exc:
-        print(f"harness error: {exc}", file=sys.stderr)
-        _cost_so_far(ws)
-        code = 2
+    except (budget.Refusal, ledger.Refused, HarnessError, ledger.LedgerError) as exc:
+        print(f"{'harness error' if run_id else 'refused'}: {exc}", file=sys.stderr)
+        code = 3 if run_id else 2
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
-        _cost_so_far(ws)
-        code = 2
+        code = 3 if run_id else 2
     except Exception as exc:
-        # Never exit 1 here: 1 means a scenario failed. The type only, not the
-        # message, in case it carries a value.
+        # The type only, not the message, in case it carries a value.
         print(f"harness error: unexpected {type(exc).__name__}", file=sys.stderr)
-        _cost_so_far(ws)
-        code = 2
+        code = 3 if run_id else 2
     finally:
-        if ws is not None:
-            left = ws.close()
-            if left:
-                print("CLEANUP FAILED: " + "; ".join(left), file=sys.stderr)
-                code = 3
+        try:
+            ws.stop_instance()                      # no new call can start once the instance is gone
+        except Exception:
+            pass
+        if mtr is not None:
+            mtr.drain()                             # then every call still out is settled or charged
+            mtr.stop()
+        if run_id is not None:
+            row = ledger.run_row(conn, run_id)
+            if row["state"] == "open":
+                ledger.finish_run(conn, run_id, "stopped", len(results), sum(case_passed(r) for r in results))
+        if run_conn is not None:
+            run_conn.close()
+        left = ws.close()
+        if left:
+            print("CLEANUP FAILED: " + "; ".join(left), file=sys.stderr)
+            code = 3
     return code
+
+
+def main(argv=None):
+    args = parse(argv)
+    try:
+        if args.ledger_init:
+            ledger.init(_ledger_path(args))
+            print(f"ledger created at {_ledger_path(args)}")
+            return 0
+        if args.ledger:
+            return ledger_report(args)
+        if args.check:
+            return check_mode(args)
+        if args.plan:
+            return plan_mode(args)
+        if args.run_plan:
+            return run_plan_mode(args)
+        print("every run needs a plan: scripts/accept --plan ... then --run-plan <hash> "
+              "(or --check, --ledger, --ledger-init)", file=sys.stderr)
+        return 2
+    except scenarios.ScenarioError as exc:
+        print(f"scenario file error: {exc}", file=sys.stderr)
+        return 2
+    except (budget.Refusal, ledger.LedgerError, HarnessError, prices.PriceError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Never exit 1 here: 1 means a case failed. The type only, not the message.
+        print(f"harness error: unexpected {type(exc).__name__}", file=sys.stderr)
+        return 2

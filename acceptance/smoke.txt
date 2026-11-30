@@ -1,0 +1,6 @@
+# The post-deploy smoke: exactly three scenario ids, one task add, one list read,
+# one track check. Every pre-deploy list contains these three, so the smoke can
+# be compared with the run before it.
+relaxed-add-to-my-list
+did-i-add-eggs
+what-chapter-am-i-on
