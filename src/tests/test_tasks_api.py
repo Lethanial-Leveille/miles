@@ -26,7 +26,9 @@ from test_review_v2 import (world, fixed_night, _session, _in_turn,   # noqa: F4
                             TOMORROW, NOW as REVIEW_NOW)
 
 TASK_KEYS = {"id", "title", "short_title", "notes", "daily", "status", "must_do",
-             "scheduled_for", "due_date", "start_date", "overdue", "has_block", "source"}
+             "scheduled_for", "due_date", "start_date", "overdue", "has_block", "source",
+             # Migration 052 (tasks-editing-reading contract).
+             "weekdays", "repeat_label", "track", "assignment", "link"}
 NOW = datetime(2026, 11, 25, 12, 0)              # Wednesday noon, the 4am day is the 25th
 
 
@@ -72,7 +74,8 @@ def test_overview_shape_and_labels(client, db):
     assert body["backlog"][0] == {
         "id": backlog, "title": "Project 3", "short_title": None, "notes": None,
         "daily": False, "status": "pending", "must_do": False, "scheduled_for": None,
-        "due_date": "2026-11-30", "start_date": None, "overdue": False, "has_block": False, "source": "manual"}
+        "due_date": "2026-11-30", "start_date": None, "overdue": False, "has_block": False, "source": "manual",
+        "weekdays": None, "repeat_label": None, "track": None, "assignment": None, "link": None}
 
 
 def test_days_parameter(client, db):
@@ -196,7 +199,7 @@ def test_title_of_200_is_fine(client):
 def test_complete_keeps_keys_and_adds_task(client, db):
     task = _add(db, "Do it", scheduled_for="2026-11-25")
     body = client.post(f"/tasks/{task}/complete").json()
-    assert set(body) == {"completed", "day", "task"}
+    assert set(body) == {"completed", "day", "task", "change_id"}
     assert body["completed"] is True and body["day"] == "2026-11-25"
     assert set(body["task"]) == TASK_KEYS and body["task"]["status"] == "done"
     assert client.post("/tasks/9999/complete").status_code == 404
@@ -215,7 +218,7 @@ def test_reopen_one_time(client, db):
     client.post(f"/tasks/{task}/complete")
     r = client.post(f"/tasks/{task}/reopen")
     assert r.status_code == 200
-    assert set(r.json()) == {"task"} and r.json()["task"]["status"] == "pending"
+    assert set(r.json()) == {"task", "change_id"} and r.json()["task"]["status"] == "pending"
     assert not db.task_completed_on(task, "2026-11-25")
     assert [t[0] for t in db.tasks_today(NOW)] == [task]
 
@@ -274,6 +277,65 @@ def test_backlog_removes_only_a_miles_block(client, db, monkeypatch):
     assert r.status_code == 200 and r.json()["task"]["has_block"] is False
     assert fake.written() == [("delete", fake_google.MILES, "milesblock")]
     assert db.get_task(task)["calendar_event_id"] is None
+
+
+def test_undoing_a_backlog_move_puts_the_block_back_and_remembers_its_new_id(client, db, monkeypatch):
+    fake = fake_google.install(monkeypatch)
+    start, end = datetime(2026, 11, 26, 10), datetime(2026, 11, 26, 11)
+    fake.add(fake_google.MILES, "milesblock", "Study", start, end)
+    task = _add(db, "Study", scheduled_for="2026-11-26")
+    db.set_task_calendar_event(task, "milesblock", NOW)
+    moved = client.post(f"/tasks/{task}/backlog").json()
+    assert db.get_task(task)["calendar_event_id"] is None
+    undone = client.post(f"/tasks/changes/{moved['change_id']}/undo")
+    assert undone.status_code == 200 and undone.json()["calendar"] == "restored"
+    restored = db.get_task(task)
+    assert restored["scheduled_for"] == "2026-11-26" and restored["calendar_event_id"]
+    block = fake.events[fake_google.MILES][restored["calendar_event_id"]]
+    assert block["summary"] == "Study"
+
+
+def test_undoing_a_backlog_move_says_when_the_block_could_not_be_put_back(client, db, monkeypatch):
+    import calendar_tools
+    fake = fake_google.install(monkeypatch)
+    fake.add(fake_google.MILES, "milesblock", "Study", datetime(2026, 11, 26, 10), datetime(2026, 11, 26, 11))
+    task = _add(db, "Study", scheduled_for="2026-11-26")
+    db.set_task_calendar_event(task, "milesblock", NOW)
+    moved = client.post(f"/tasks/{task}/backlog").json()
+
+    def failing(*args, **kwargs):
+        raise TimeoutError("no answer")
+    monkeypatch.setattr(calendar_tools, "add_miles_event", failing)
+    undone = client.post(f"/tasks/changes/{moved['change_id']}/undo").json()
+    assert undone["calendar"] == "unknown" and "couldn't confirm" in undone["said"]
+    assert db.get_task(task)["scheduled_for"] == "2026-11-26" and db.get_task(task)["calendar_event_id"] is None
+
+
+def test_a_backlog_move_whose_block_cannot_be_read_first_changes_nothing(client, db, monkeypatch):
+    import calendar_tools
+    fake = fake_google.install(monkeypatch)
+    fake.add(fake_google.MILES, "milesblock", "Study", datetime(2026, 11, 26, 10), datetime(2026, 11, 26, 11))
+    task = _add(db, "Study", scheduled_for="2026-11-26")
+    db.set_task_calendar_event(task, "milesblock", NOW)
+
+    real, calls = calendar_tools.get_miles_event, []
+
+    def timed_out_once(event_id):
+        calls.append(event_id)
+        if len(calls) == 1:
+            raise TimeoutError("snapshot lookup timed out")
+        return real(event_id)
+    monkeypatch.setattr(calendar_tools, "get_miles_event", timed_out_once)
+    r = client.post(f"/tasks/{task}/backlog")
+    # The delete would have worked, but without the block's details an undo
+    # could not put it back, so nothing is deleted or moved.
+    assert r.status_code == 502
+    assert fake.written() == [] and "milesblock" in fake.events[fake_google.MILES]
+    kept = db.get_task(task)
+    assert kept["scheduled_for"] == "2026-11-26" and kept["calendar_event_id"] == "milesblock"
+    with closing(sqlite3.connect(db.DB_PATH)) as conn:
+        kinds = [row[0] for row in conn.execute("SELECT kind FROM task_changes")]
+    assert all(kind == "task_add" for kind in kinds)
 
 
 def test_backlog_never_touches_an_evallo_event(client, db, monkeypatch):
@@ -485,7 +547,8 @@ def test_repeated_actions_leave_consistent_occurrences(client, db, recurrence):
     body = {"day": "2026-11-25"}
     for _ in range(2):
         assert client.post(f"/tasks/{task}/complete", json=body).status_code == 200
-    assert _task_state(db)[1] == [(task, "2026-11-24"), (task, "2026-11-25")]
+    # A repeat of an already-done one time task is a no-op (no second completion row).
+    assert _task_state(db)[1] == ([(task, "2026-11-24"), (task, "2026-11-25")] if recurrence else [(task, "2026-11-24")])
     response = client.post(f"/tasks/{task}/reopen", json=body)
     assert response.status_code == 200 and response.json()["task"]["status"] == "pending"
     after = _task_state(db)
@@ -708,3 +771,29 @@ def test_existing_voice_and_review_completion_cannot_confirm_a_prestart_write(db
     with pytest.raises(ToolNotice, match="Nothing was marked done"):
         nr.update_task_status(task, "done", now=NOW)
     assert _task_state(db) == before
+
+
+def test_a_second_completion_of_a_done_one_time_task_is_a_no_op_with_no_change(client, db):
+    task = _add(db, "Sample")
+    first = client.post(f"/tasks/{task}/complete", json={"day": "2026-11-25"})
+    assert first.status_code == 200
+    before = _task_state(db)
+    changes = db_changes(db)
+    second = client.post(f"/tasks/{task}/complete", json={"day": "2026-11-25"})
+    assert second.status_code == 200
+    assert _task_state(db) == before and db_changes(db) == changes
+
+
+def db_changes(db):
+    with closing(sqlite3.connect(db.DB_PATH)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM task_changes").fetchone()[0]
+
+
+def test_completing_a_task_on_a_day_its_weekdays_leave_out_is_refused(client, db):
+    # 2026-11-25 is a Wednesday (ISO 3); the task now runs Thursdays only.
+    task = _add(db, "Sample", recurrence="daily")
+    with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
+        conn.execute("UPDATE tasks SET weekdays = '4' WHERE id = ?", (task,))
+    response = client.post(f"/tasks/{task}/complete", json={"day": "2026-11-25"})
+    assert response.status_code == 409 and response.json()["code"] == "not_today"
+    assert not db.task_completed_on(task, "2026-11-25")

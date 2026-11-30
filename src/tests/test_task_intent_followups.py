@@ -67,7 +67,7 @@ def test_a_calendar_delete_on_a_flagged_turn_keeps_its_own_confirm_first_flow(tu
 
 def test_a_covered_tool_is_refused_on_a_no_change_turn(turn, monkeypatch):
     ran = _ran(monkeypatch)
-    result = asyncio.run(turn.run("what is on my list", [block("set_timer", {"amount": 5, "unit": "minutes"})],
+    result = asyncio.run(turn.run("what is on my grocery list", [block("set_timer", {"amount": 5, "unit": "minutes"})],
                                   intent=Intent("no_change")))
     assert ran == [] and "Nothing was changed" in result.text
 
@@ -473,9 +473,9 @@ COVERED = {"task_add", "task_complete", "archive_task", "task_skip_today", "list
 
 
 @pytest.mark.parametrize("said, wrong", [
-    ("what is on my list", Intent("list_add", "list")),
+    ("what is on my grocery list", Intent("list_add", "grocery list")),
     ("did I finish reading", Intent("task_complete", "reading")),
-    ("what is on my tasks today", Intent("task_add", "tasks")),
+    ("what tasks do I have today", Intent("task_add", "tasks")),
     ("have I got a timer going", Intent("timer", "timer", "going"))])
 def test_a_read_question_never_gets_the_nothing_was_changed_line(turn, db, said, wrong):
     db.add_task("reading", "daily")

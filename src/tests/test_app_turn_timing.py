@@ -79,9 +79,9 @@ def test_a_column_of_another_kind_is_refused(definition):
         database._migration_051_timing_stage_columns(conn)
 
 
-def test_the_schema_is_at_51_and_old_code_could_still_insert():
+def test_the_schema_is_at_head_and_old_code_could_still_insert():
     conn = sqlite3.connect(database.DB_PATH)
-    assert conn.execute("SELECT version FROM schema_version").fetchone() == (51,)
+    assert conn.execute("SELECT version FROM schema_version").fetchone() == (database.MIGRATIONS[-1][0],)
     # What the code of the previous deploy runs: it names its own columns.
     conn.execute("INSERT INTO timing_log (created_at, turn_type, claude_ttft_ms) VALUES ('t', 'initial', 1.0)")
     assert conn.execute("SELECT intent_ms, retrieval_ms FROM timing_log").fetchone() == (None, None)
@@ -142,12 +142,12 @@ def test_retrieval_with_no_turn_open_records_nothing(monkeypatch):
 
 def test_an_app_turn_writes_its_row_with_the_stages_it_went_through(turn, monkeypatch):
     monkeypatch.setattr(brain.registry, "call", lambda name, args: "Still to do today: Reading.")
-    asyncio.run(turn.run("What's on my list for today", [block("tasks_today")], intent=Intent("no_change"),
+    asyncio.run(turn.run("What do I have left to do today", [block("tasks_today")], intent=Intent("no_change"),
                          more=[Stream([], draft="Reading is left.")], device="app", channel="voice"))
     rows = _rows()
     assert len(rows) == 1
     row = rows[0]
-    assert row["turn_type"] == "app" and row["transcript"] == "What's on my list for today"
+    assert row["turn_type"] == "app" and row["transcript"] == "What do I have left to do today"
     assert row["response"] and row["total_perceived_ms"] > 0
     assert row["intent_ms"] is not None, "the intent step ran on this flagged turn"
     assert row["tool_ms"] is not None, "a tool ran"

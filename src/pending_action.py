@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from uuid import uuid4
 
+import task_changes
 from tools import Permission, permits, tool
 
 # Long enough to answer a question, short enough that a "yes" to something
@@ -254,6 +255,9 @@ def propose(description, run, now=None):
     eleven" is asked again instead of confirming the first version."""
     global _pending
     now = time.monotonic() if now is None else now
+    # Staging writes nothing, so the change log gets no row for this call; the
+    # confirmation that runs it logs one (see _run_logged).
+    task_changes.note_proposal()
     context = _turn_context.get()
     if context is not None:
         spec = _tool_context.get()
@@ -295,6 +299,15 @@ def announce(text):
 
 
 def current_turn():
+    """What identifies this turn for grouping changes (the calendar undo).
+
+    A live turn is its own conversation turn. Only code outside a live turn
+    falls back to the global counter, which begin_turn advances. Live turns
+    never call begin_turn, so before Nov 29 2026 every calendar change since a
+    restart joined one group, and an undo took all of them back at once."""
+    context = _turn_context.get()
+    if context is not None:
+        return ("live", id(context.conversation), context.index)
     with _lock:
         return _turn
 
@@ -354,7 +367,7 @@ def resolve(approved, now=None):
                 outcomes.append("Remaining changes were cancelled before execution.")
                 break
             try:
-                outcome = run()
+                outcome = _run_logged(description, run)
                 outcomes.append(outcome if isinstance(outcome, str) and outcome.strip()
                                 else f"Could not confirm the result of: {description}.")
             except Exception:
@@ -380,17 +393,30 @@ def resolve(approved, now=None):
     # Outside the lock: these are network calls, and holding the lock through
     # them would stall the next turn's begin_turn behind Google.
     if len(pending.changes) == 1:
-        return pending.changes[0][1]()
+        return _run_logged(*pending.changes[0])
     # In a batch one failure must not hide the rest, in either direction: what
     # was done and what was not are both reported, so Nova never says "Done"
     # over a half finished batch.
     results = []
     for description, run in pending.changes:
         try:
-            results.append(str(run()))
+            results.append(str(_run_logged(description, run)))
         except Exception as exc:
             results.append(f"Failed, not done: {description} ({exc}).")
     return " ".join(results)
+
+
+def _run_logged(description, run):
+    """Run one confirmed change. A change that logs its own row (a calendar
+    write) is left as it is; any other gets a summary row that undo stops at."""
+    with task_changes.tool_call() as call:
+        outcome = run()
+    if not call.logged:
+        try:
+            task_changes.log_summary("confirmed", description[:1].lower() + description[1:])
+        except Exception:
+            print("Confirmed change not logged.", flush=True)
+    return outcome
 
 
 @tool(

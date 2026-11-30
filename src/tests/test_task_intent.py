@@ -135,7 +135,7 @@ def test_a_flagged_turn_costs_exactly_one_intent_call(turn, db):
     ("add call the bank at dawn", "call the bank", "at dawn"),
     ("add call the bank at dawn", "call the bank at dawn", ""),
     ("add call the bank at half past five", "call the bank", "at half past five"),
-    ("add water plants Saturdays", "water plants Saturdays", ""),
+    ("add water plants every other Saturday", "water plants every other Saturday", ""),
 ])
 def test_unsupported_timing_writes_nothing_and_asks(turn, db, utterance, target, timing_words):
     result = asyncio.run(turn.run(utterance, intent=Intent("task_add", target, timing_words)))
@@ -382,7 +382,7 @@ def test_streaming_route_never_shows_provisional_success(turn, db, monkeypatch, 
     monkeypatch.setattr(brain, "effective_tier", lambda: "hokage")
     monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user, lambda: "fake-actor")
     turn.rounds.append(Stream([], "Done. I saved the task."))
-    body = {"message": "add water plants Saturdays", "channel": "text",
+    body = {"message": "add water plants every other Saturday", "channel": "text",
             "conversation_id": str(uuid4()), "request_id": str(uuid4())}
     client = TestClient(server.app)
     if route == "/chat":
@@ -444,3 +444,16 @@ def test_the_closed_gate_offers_nothing_but_a_pending_confirmation():
     safety = TurnSafety("hello", gate=task_intent.closed_gate())
     names = {s["name"] for s in safety.tool_schemas(brain.registry.api_schemas(), brain.registry)}
     assert "set_timer" not in names and "confirm_pending_action" not in names and "get_weather" in names
+
+
+def test_a_turn_whose_reply_comes_back_empty_still_answers(turn, db):
+    # Nov 29 2026: "Add water to the cactus" by voice ended with nothing spoken
+    # and no history row. Every turn answers unless it was ignored or dismissed.
+    result = asyncio.run(turn.run("Add water to the cactus", [], intent=Intent("no_change")))
+    assert result.text == brain.EMPTY_REPLY
+    assert brain.EMPTY_REPLY in turn.audio
+
+
+def test_an_ignored_turn_stays_silent(turn, db):
+    result = asyncio.run(turn.run("yeah I told him already", [block("ignore", {})]))
+    assert result.text == "" and turn.audio == []

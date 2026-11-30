@@ -76,7 +76,7 @@ def _above_read(names):
 
 
 @pytest.mark.parametrize("text", [
-    "what is on my list for today", "what's on my calendar today", "did I add eggs", "what reminders do I have",
+    "what do I have left to do today", "what's on my calendar today", "did I add eggs", "what reminders do I have",
     "tell me what is on my list", "show me my calendar"])
 @pytest.mark.parametrize("device,channel", [("app", "voice"), ("app", "text"), ("pi", "voice")])
 def test_a_read_is_offered_no_tool_above_read_including_timers(turn, text, device, channel):
@@ -102,7 +102,7 @@ def gate_hides_everything(turn):
 
 
 def test_the_read_tools_are_still_there(turn):
-    asyncio.run(turn.run("what is on my list for today", [], intent=Intent("no_change")))
+    asyncio.run(turn.run("what do I have left to do today", [], intent=Intent("no_change")))
     assert {"tasks_today", "get_weather"} <= _offered_names(turn)
 
 
@@ -144,7 +144,7 @@ def test_a_mutating_call_in_the_first_round_beside_a_read_gives_the_read(turn, m
     ran = []
     _patch_registry(monkeypatch, ran)
     result = asyncio.run(turn.run(
-        "what is on my list for today",
+        "what do I have left to do today",
         [block("tasks_today"), block("cancel_reminder", {"content": "Stretching"}, id="b")],
         intent=Intent("no_change"), device="app", channel="text"))
     assert [name for name, _ in ran] == ["tasks_today"]
@@ -157,7 +157,7 @@ def test_a_mutating_call_in_the_first_round_beside_a_read_gives_the_read(turn, m
 def test_every_kind_of_tool_above_read_is_refused_on_a_read(turn, monkeypatch, tool, args):
     ran = []
     _patch_registry(monkeypatch, ran)
-    result = asyncio.run(turn.run("what is on my list for today", [block("tasks_today"), block(tool, args, id="b")],
+    result = asyncio.run(turn.run("what do I have left to do today", [block("tasks_today"), block(tool, args, id="b")],
                                   intent=Intent("no_change")))
     assert tool not in [name for name, _ in ran]
     assert result.text == LIST_TEXT
@@ -166,7 +166,7 @@ def test_every_kind_of_tool_above_read_is_refused_on_a_read(turn, monkeypatch, t
 def test_with_nothing_fetched_the_refusal_is_still_spoken(turn, monkeypatch):
     ran = []
     _patch_registry(monkeypatch, ran)
-    result = asyncio.run(turn.run("what is on my list for today", [block("cancel_reminder", {"content": "x"})],
+    result = asyncio.run(turn.run("what do I have left to do today", [block("cancel_reminder", {"content": "x"})],
                                   intent=Intent("no_change")))
     assert ran == [] and NOT_ASKED in result.text
 

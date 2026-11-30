@@ -13,11 +13,21 @@ ToolNotice instead of returned. It goes back to her like an error, so she says
 it rather than "Done.", and is logged as a notice rather than an error.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+
+import task_changes
+import task_matching
+import task_scheduling
 from database import (
     TaskNotStarted,
+    TaskNotDue,
+    TaskNothingToDo,
     TaskSkipped,
     active_tasks_matching,
+    edit_task,
+    task_candidates,
+    weekdays_list,
+    weekdays_text,
     add_list_item,
     add_task,
     archive_task,
@@ -28,12 +38,13 @@ from database import (
     get_or_create_list,
     get_task,
     skip_task_if_due,
+    task_clock,
     list_items,
     task_day,
     tasks_today,
     unchecked_items_matching,
 )
-from tools import AUTHORIZED_DAY, AUTHORIZED_ITEM, AUTHORIZED_TASK, Permission, ToolNotice, tool
+from tools import AUTHORIZED_DAY, AUTHORIZED_ITEM, AUTHORIZED_PLAN, AUTHORIZED_TASK, Permission, ToolNotice, tool
 
 
 def stored_list_name(spoken):
@@ -78,7 +89,13 @@ def _the_task(words):
     resolved again; if it is no longer active, nothing is changed."""
     authorized = AUTHORIZED_TASK.get()
     if authorized is None:
-        return _one(active_tasks_matching(words), "task", words)
+        # The same scored matching the intent step uses (task_matching).
+        found = task_matching.choose(words, task_candidates(_write_day()))
+        if found.kind == "one":
+            return found.row["id"], found.row["text"], found.row["recurrence"]
+        if found.kind == "none":
+            raise ToolNotice(f"No task matches '{words}'.")
+        raise ToolNotice(f"{found.text} Ask which one.")
     task = get_task(authorized)
     if task is None or task["archived_at"] is not None:
         raise ToolNotice("That task is no longer active. Nothing was changed.")
@@ -89,7 +106,7 @@ def _write_day():
     """The task day for a write: the one the intent step validated, so a
     request spoken before the 4am rollover is recorded for the day he meant,
     even when the clock has moved on. Without a validated day, today."""
-    return AUTHORIZED_DAY.get() or task_day(datetime.now())
+    return AUTHORIZED_DAY.get() or task_day()
 
 
 def written_form(words):
@@ -257,6 +274,10 @@ _TASK_WORDS = {"type": "string",
             "start_date": {"type": "string",
                            "description": "YYYY-MM-DD first day of a daily task, only when he "
                                           "said one, like 'starting Monday'; omit otherwise"},
+            "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                         "description": "ISO weekdays (1 Monday to 7 Sunday) a repeating task runs on, "
+                                        "only when he named days, like 'every Sunday' [7]; with "
+                                        "recurrence daily. Omit for every day."},
         },
         "required": ["task"],
     },
@@ -264,21 +285,32 @@ _TASK_WORDS = {"type": "string",
     returns_to_model=False,
     min_tier="hokage",
 )
-def task_add_tool(task, recurrence=None, start_date=None):
+def task_add_tool(task, recurrence=None, start_date=None, weekdays=None):
     task = written_form(task)
-    if start_date is not None:
+    if weekdays is not None:
         try:
-            first = date.fromisoformat(start_date)
+            days = weekdays_list(weekdays_text(weekdays))
         except ValueError:
-            raise ToolNotice("That first day is not a real date. Nothing was changed.") from None
-        if recurrence != "daily" or first < date.fromisoformat(task_day(datetime.now())):
+            raise SpokenNotice("Those days are not days of the week. Nothing was changed.") from None
+        if recurrence != "daily":
+            raise SpokenNotice("Days of the week need a repeating task. Nothing was changed.")
+        first = None
+        if start_date is not None:
+            first = _first_day(start_date)
+        add_task(task, "daily", now=task_clock(), start_date=start_date, weekdays=weekdays)
+        repeat = task_scheduling.repeat_words(days)
+        starting = f", starting {first.strftime('%A, %B')} {first.day}" if first else ""
+        return f"Added the repeating task: {task}, {repeat}{starting}."
+    if start_date is not None:
+        first = _first_day(start_date)
+        if recurrence != "daily":
             raise ToolNotice("A first day needs a daily task and cannot be in the past. "
                              "Nothing was changed.")
-        add_task(task, recurrence, now=datetime.now(), start_date=start_date)
+        add_task(task, recurrence, now=task_clock(), start_date=start_date)
         return f"Added the daily task: {task}, starting {first.strftime('%A, %B')} {first.day}."
     # A one time task said aloud is for today, so it gets today's day. With no
     # day it would be in the backlog, which is not on today's list.
-    captured = datetime.now()
+    captured = task_clock()
     add_task(task, recurrence, now=captured,
              scheduled_for=_write_day() if recurrence is None else None)
     if recurrence == "daily":
@@ -287,8 +319,24 @@ def task_add_tool(task, recurrence=None, start_date=None):
 
 
 
+def _first_day(start_date):
+    try:
+        first = date.fromisoformat(start_date)
+    except ValueError:
+        raise ToolNotice("That first day is not a real date. Nothing was changed.") from None
+    if first < date.fromisoformat(task_day()):
+        raise ToolNotice("A first day needs a daily task and cannot be in the past. "
+                         "Nothing was changed.")
+    return first
+
+
 class TaskEligibilityNotice(ToolNotice):
     """User facing explanation of a daily task's first eligible day."""
+
+
+class SpokenNotice(TaskEligibilityNotice):
+    """A refusal a task tool words exactly, spoken as it stands on a guarded
+    turn (the executor replaces other notices with a generic line)."""
 
 
 @tool(
@@ -308,14 +356,30 @@ class TaskEligibilityNotice(ToolNotice):
 )
 def task_complete_tool(task):
     task_id, text, _ = _the_task(task)
+    day = _write_day()
+    row = get_task(task_id)
+    if row is not None and row.get("track_id"):
+        # A track task is named by today's computed title (migration 053).
+        import tracks
+        text = tracks.title_for(row, day) or text
+    log = {}
     try:
-        if not complete_task(task_id, day=_write_day()):
+        done = (complete_task(task_id, day=day, log=log) if row is not None and row.get("track_id")
+                else complete_task(task_id, day=day))
+        if not done:
             raise ToolNotice("That task is no longer active. Nothing was changed.")
     except TaskNotStarted as exc:
         raise TaskEligibilityNotice(f"{text} starts {exc.start_date}. Nothing was marked done.") from None
     except TaskSkipped:
         raise TaskEligibilityNotice(f"{text} was skipped today, so it is not due. Nothing was marked done.") from None
-    return f"Marked done: {text}."
+    except TaskNothingToDo:
+        raise TaskEligibilityNotice(f"There is nothing to complete for {text} right now. Nothing was marked done.") from None
+    except TaskNotDue:
+        raise TaskEligibilityNotice(f"{text} is not due today. Nothing was marked done.") from None
+    # A track's advance can add a sentence: a new cycle, a finished book, or a
+    # question about a chapter's length or the table of contents.
+    note = log.get("track_note")
+    return f"Marked done: {text}. {note}" if note else f"Marked done: {text}."
 
 
 @tool(
@@ -371,6 +435,7 @@ def task_skip_today_tool(task):
         "inactive": "That task is no longer active.",
         "not_daily": f"{text} is a one time task, so there is no day to skip.",
         "not_started": f"{text} has not started yet, so it is not due today.",
+        "not_today": f"{text} isn't on today's list, so there is nothing to skip.",
         "done": f"{text} is already done today.",
         "already": f"{text} was already skipped today.",
     }
@@ -390,7 +455,177 @@ def task_skip_today_tool(task):
     min_tier="hokage",
 )
 def tasks_today_tool():
+    import tracks
+    tracks.refresh_titles()
     rows = tasks_today()
     if not rows:
         return "Nothing left to do today."
-    return "Still to do today: " + ", ".join(row[1] for row in rows) + "."
+    return "Still to do today: " + ", ".join(_listed(row) for row in rows) + "."
+
+
+def _listed(row):
+    """A title as read out, with a repeating task marked: "Reading (daily)",
+    "Stretch (Sundays)"."""
+    task_id, text, recurrence = row
+    if recurrence is None:
+        return text
+    task = get_task(task_id)
+    label = task_scheduling.repeat_label(weekdays_list(task["weekdays"] if task else None))
+    return f"{text} ({label.lower() if label == 'Daily' else label})"
+
+
+# ── Rename, move, repeat edits and undo (migration 052) ──
+# Each writes only what the intent step validated (AUTHORIZED_PLAN), and logs
+# its change in the write's own transaction. A refusal is a SpokenNotice, so
+# its exact words are said.
+
+def _plan():
+    return AUTHORIZED_PLAN.get() or {}
+
+
+@tool(
+    name="task_rename",
+    description="Give one of his tasks a new title. Call this for 'rename call the bank to call the credit union'.",
+    input_schema={
+        "type": "object",
+        "properties": {"task": _TASK_WORDS,
+                       "new_title": {"type": "string", "description": "The new title, in his words"}},
+        "required": ["task", "new_title"],
+    },
+    permission=Permission.WRITE,
+    returns_to_model=False,
+    min_tier="hokage",
+)
+def task_rename_tool(task, new_title):
+    task_id, text, _ = _the_task(task)
+    new = _plan().get("title") or written_form(new_title)
+    if not new.strip() or len(new) > 200:
+        raise SpokenNotice("That name can't be used. Nothing was changed.")
+    outcome, _change = edit_task(task_id, kind="task_rename", summary=f"renaming {text} to {new}", text=new)
+    if outcome != "ok":
+        raise SpokenNotice("That task is no longer active. Nothing was changed.")
+    return f"Renamed {text} to {new}."
+
+
+@tool(
+    name="task_move",
+    description=("Move one of his tasks to another day or to the backlog. Call this for 'move call the "
+                 "bank to Friday' or 'move the essay to the backlog'. A repeating task moved to tomorrow "
+                 "skips today."),
+    input_schema={
+        "type": "object",
+        "properties": {"task": _TASK_WORDS,
+                       "to": {"type": "string", "description": "The day, like 'Friday' or 'tomorrow', or "
+                                                               "'the backlog', in his words"}},
+        "required": ["task", "to"],
+    },
+    permission=Permission.EXTERNAL_WRITE,
+    returns_to_model=False,
+    min_tier="hokage",
+)
+def task_move_tool(task, to):
+    import tasks_view
+    from task_intent import day_words, next_scheduled_day, resolve_move_day
+    task_id, text, recurrence = _the_task(task)
+    today = date.fromisoformat(_write_day())
+    plan = _plan()
+    where = plan.get("to")
+    if where is None:
+        kind, day = resolve_move_day(to, today)
+        if kind == "ask":
+            raise SpokenNotice(f"{day} Nothing was changed.")
+        where = "backlog" if kind == "backlog" else (
+            "skip" if recurrence is not None and day == today + timedelta(days=1) else day.isoformat())
+    if where == "skip":
+        if recurrence is None:
+            raise SpokenNotice(f"{text} doesn't repeat. Nothing was changed.")
+        outcome = skip_task_if_due(task_id, today.isoformat())
+        if outcome != "ok":
+            raise SpokenNotice(f"{text} can't be skipped today. Nothing was changed.")
+        after = date.fromisoformat(plan["next"]) if plan.get("next") else next_scheduled_day(get_task(task_id), today)
+        return f"Skipped {text} today. It's next on {after.strftime('%A')}."
+    if recurrence is not None:
+        raise SpokenNotice(f"{text} repeats, so it can only move to tomorrow. Nothing was changed.")
+    if where == "backlog":
+        import nightly_review
+        try:
+            tasks_view.to_backlog(task_id, nightly_review._remove_block_of, nightly_review.drop_from_open_reviews)
+        except tasks_view.TaskError as exc:
+            if exc.status == 502:
+                raise SpokenNotice("I couldn't remove its calendar block, so it stays where it was. "
+                                   "Nothing was changed.") from None
+            raise SpokenNotice(f"{exc.detail}. Nothing was changed.") from None
+        return f"Moved {text} to the backlog."
+    day = date.fromisoformat(where)
+    try:
+        _change, calendar, old = tasks_view.reschedule(task_id, day, f"moving {text} to {day_words(day, today)}")
+    except tasks_view.TaskError:
+        raise SpokenNotice("That task is no longer active. Nothing was changed.") from None
+    said = f"Moved {text} to {day_words(day, today)}."
+    return said + tasks_view.block_sentence(calendar, old or today, today)
+
+
+@tool(
+    name="task_repeat_edit",
+    description=("Change the days one of his repeating tasks repeats on, or stop it repeating. Call this "
+                 "for 'make reading every Sunday instead' or 'stop repeating stretch'."),
+    input_schema={
+        "type": "object",
+        "properties": {"task": _TASK_WORDS,
+                       "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                                    "description": "ISO weekdays (1 Monday to 7 Sunday) it should repeat on"},
+                       "stop": {"type": "boolean", "description": "true to stop it repeating"}},
+        "required": ["task"],
+    },
+    permission=Permission.WRITE,
+    returns_to_model=False,
+    min_tier="hokage",
+)
+def task_repeat_edit_tool(task, weekdays=None, stop=False):
+    task_id, text, recurrence = _the_task(task)
+    if recurrence is None:
+        raise SpokenNotice(f"{text} doesn't repeat. Nothing was changed.")
+    plan = _plan()
+    if plan:
+        stop, weekdays = plan.get("stop", False), plan.get("weekdays")
+    if stop:
+        # Stopping keeps the history: the task is archived, like "stop X for good".
+        if not archive_task(task_id, kind="task_repeat", summary=f"stopping {text} repeating"):
+            raise SpokenNotice("That task is no longer active. Nothing was changed.")
+        return f"Stopped repeating {text}. Its history is kept."
+    try:
+        stored = weekdays_text(weekdays) if weekdays else None
+    except ValueError:
+        raise SpokenNotice("Those days are not days of the week. Nothing was changed.") from None
+    words = task_scheduling.repeat_words(weekdays_list(stored))
+    row = get_task(task_id)
+    if row is not None and row.get("track_id"):
+        # A track task's days are the track's schedule (migration 053).
+        import tracks
+        try:
+            tracks.set_weekdays(row["track_id"], weekdays_list(stored), summary=f"making {text} repeat {words}")
+        except tracks.TrackRefused as exc:
+            raise SpokenNotice(exc.said) from None
+        return f"{text} now repeats {words}."
+    outcome, _change = edit_task(task_id, kind="task_repeat", summary=f"making {text} repeat {words}",
+                                 weekdays=stored)
+    if outcome != "ok":
+        raise SpokenNotice("That task is no longer active. Nothing was changed.")
+    return f"{text} now repeats {words}."
+
+
+@tool(
+    name="task_undo",
+    description=("Undo the last change he made, of any kind, within thirty minutes. Call this for 'undo "
+                 "that', 'undo' or 'put it back'."),
+    input_schema={"type": "object", "properties": {}},
+    permission=Permission.EXTERNAL_WRITE,
+    returns_to_model=False,
+    min_tier="hokage",
+)
+def task_undo_tool():
+    import tasks_view
+    try:
+        return tasks_view.undo()["said"]
+    except task_changes.UndoRefused as exc:
+        raise SpokenNotice(exc.said) from None

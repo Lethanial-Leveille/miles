@@ -420,7 +420,7 @@ def test_daily_task_by_voice_then_done_then_retired(db):
         "Added the daily task: Take my vitamins."
     registry.call("task_add", {"task": "call the bank"})
     assert registry.call("tasks_today", {}) == \
-        "Still to do today: Take my vitamins, Call the bank."
+        "Still to do today: Take my vitamins (daily), Call the bank."
     assert registry.call("task_complete", {"task": "vitamins"}) == \
         "Marked done: Take my vitamins."
     assert registry.call("tasks_today", {}) == "Still to do today: Call the bank."

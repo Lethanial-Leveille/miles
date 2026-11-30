@@ -39,6 +39,12 @@ AUTHORIZED_ITEM: ContextVar = ContextVar("authorized_item", default=None)
 AUTHORIZED_DAY: ContextVar = ContextVar("authorized_day", default=None)
 
 
+# The rest of what the intent step validated for a rename, move or repeat edit
+# (the new title, the day it moves to, the weekdays), so the tool writes the
+# validated values and never re-reads the model's words.
+AUTHORIZED_PLAN: ContextVar = ContextVar("authorized_plan", default=None)
+
+
 class Permission(Enum):
     """What a tool is allowed to touch.
 

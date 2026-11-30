@@ -51,8 +51,10 @@ class _FakeStream:
 
 
 @pytest.fixture
-def turn(monkeypatch):
-    """Runs one whole turn against fakes and records everything played."""
+def turn(monkeypatch, db):
+    """Runs one whole turn against fakes and records everything played. A
+    migrated throwaway database holds the change record every write needs
+    before it runs."""
     played = []
     monkeypatch.setattr(brain, "speak", lambda text, *a, **k: played.append(text))
     monkeypatch.setattr(brain.phrasebank, "play",

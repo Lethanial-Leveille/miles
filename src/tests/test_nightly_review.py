@@ -379,3 +379,13 @@ def test_a_skipped_task_can_still_be_moved(db):
     nr.update_task_status(task_id, "skipped", now=NOW)
     nr.update_task_status(task_id, "moved", move_to=TOMORROW, now=NOW)
     assert [t["text"] for t in db.tasks_between(TOMORROW, TOMORROW)] == ["Laundry"]
+
+
+def test_marking_a_track_with_nothing_to_complete_done_gives_the_eligibility_notice(db):
+    # A book track whose queue has emptied: no assignment to complete (N4).
+    from test_tracks import make_books, track_tasks
+    _ids, track_id = make_books(track=True)
+    [task] = track_tasks(db, track_id)
+    with pytest.raises(ToolNotice) as notice:
+        nr.update_task_status(task["id"], "done", now=NOW)
+    assert "nothing to complete" in str(notice.value) and "Nothing was marked done" in str(notice.value)

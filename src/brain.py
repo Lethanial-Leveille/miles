@@ -23,13 +23,15 @@ from parsing import extract_memories, strip_leading_bracket_cue
 import screen_text
 from stream_router import StreamRouter
 import interrupt_speech
-from tools import AUTHORIZED_DAY, AUTHORIZED_ITEM, AUTHORIZED_TASK, registry, Permission, ToolNotice, permits
+from tools import (AUTHORIZED_DAY, AUTHORIZED_ITEM, AUTHORIZED_PLAN, AUTHORIZED_TASK, registry, Permission,
+                   ToolNotice, permits)
 from database import log_tool_call
 import alerts
 import memory_pass
 import phrasebank
 import resume
 import spoken_archive
+import task_changes
 import task_intent
 import turn_location
 from voice_action_safety import (CONFIRM, NO_ACTION, NOTHING_CHANGED, PARALLEL_READS, ClaimGate, TurnSafety,
@@ -51,6 +53,7 @@ import prowl_tools    # noqa: F401
 import pending_action # noqa: F401
 import web_search     # noqa: F401
 import lists_tasks    # noqa: F401
+import tracks_tools   # noqa: F401
 import hevy_edit      # noqa: F401
 import evallo_tools   # noqa: F401
 import imessage_tools # noqa: F401
@@ -143,6 +146,9 @@ class TurnResult(NamedTuple):
     # was never having with her, and the difference is whether she says anything.
     ignored: bool = False
     proposal_receipt: str | None = None
+    # A recommendation's verified link ({"url", "kind", "label"}), for the app
+    # to show as a button under the reply. Never typed by the model.
+    link: dict | None = None
 
 # Turn counter for the A/B alternation. Resets on service restart, which is
 # harmless: alternation stays balanced from whatever point it resumes.
@@ -490,6 +496,16 @@ async def _say(text, channel, device):
 _STAGE_WORDS = {
     "archive_task":            "Retiring the task",
     "task_skip_today":         "Skipping the task for today",
+    "task_rename":             "Renaming the task",
+    "task_move":               "Moving the task",
+    "task_repeat_edit":        "Changing when the task repeats",
+    "task_undo":               "Undoing the last change",
+    "track_edit":              "Changing the track",
+    "book_edit":               "Updating your books",
+    "category_edit":           "Changing your categories",
+    "recommend":               "Finding a recommendation",
+    "recommend_accept":        "Adding the recommendation",
+    "tracks_read":             "Checking your reading",
     "cancel_reminder":         "Cancelling a reminder",
     "check_calendar_freebusy": "Checking when you're free",
     "confirm_pending_action":  "Checking the confirmation",
@@ -758,6 +774,9 @@ def _with_recalled(messages: list, query: str, log: bool = True) -> list:
 
 
 # Quoted by the prompt and the ignore tool, so all three name the same thing.
+# Said when a turn would otherwise end with no reply at all.
+EMPTY_REPLY = "Sorry, I didn't catch that. Please say it again."
+
 NAMED_TURN_MARK = "Your wake word was heard just before this"
 NAMED_TURN_NOTE = (f"[{NAMED_TURN_MARK}. Answer any question or request in it, even "
                    "mid conversation. If it holds none, only people talking, call ignore.]")
@@ -1128,13 +1147,19 @@ def _run_tools(tool_uses, model, tier, *, safety=None):
                           f"{tier}. Say you are not allowed to do that.")
                 is_error = True
             else:
-                with pending_action.proposing_tool(spec):
+                is_write = spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
+                with pending_action.proposing_tool(spec), task_changes.tool_call(
+                        (block.name, dict(block.input)) if is_write else None) as call:
                     output = registry.call(block.name, dict(block.input))
                 is_error = (safety is not None
                             and spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
                             and (output is None or output is False))
                 if is_error:
                     output = "I could not confirm the result of that action."
+                elif spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE):
+                    # Every user visible write is in the change log; a tool that
+                    # does not log its own gets a summary row undo stops at.
+                    task_changes.log_tool_write(block.name, dict(block.input), call)
         except ToolNotice as exc:
             # Before the general case, which would catch it too. Sent as an
             # error so Nova speaks it, without "failed", because nothing did.
@@ -1191,12 +1216,15 @@ async def _dispatch_tools(blocks, model, tier, safety):
         day_token = AUTHORIZED_DAY.set(validated_day)
         item_token = AUTHORIZED_ITEM.set(
             gate.plan.get("item_id") if gate is not None and block.name == gate.tool else None)
+        plan_token = AUTHORIZED_PLAN.set(
+            dict(gate.plan) if gate is not None and block.name == gate.tool else None)
         try:
             [result] = await asyncio.to_thread(_run_tools, [block], model, tier, safety=safety)
         finally:
             AUTHORIZED_TASK.reset(token)
             AUTHORIZED_DAY.reset(day_token)
             AUTHORIZED_ITEM.reset(item_token)
+            AUTHORIZED_PLAN.reset(plan_token)
         results[index] = result
         if _tool_permission(block) is not Permission.READ:
             safety.finished[block.id] = result
@@ -1383,6 +1411,30 @@ def _log_app_turn(channel, intent, verdict, intent_ms, followup=False):
           flush=True)
 
 
+async def _ask_queued_question(final_text, channel, device, on_text, safety):
+    """After the reply, the question a Tasks tab check off left for this turn
+    (tracks.queue_question), asked once by code. Not when the reply is empty,
+    was cut off, or already asks something of its own: it then waits for the
+    next turn. Returns (final text, whether it was asked); it is marked asked
+    only once delivered."""
+    import tracks
+    if not final_text or safety.cancelled.is_set() or final_text.rstrip().endswith("?"):
+        return final_text, False
+    try:
+        held = tracks.queued_question()
+    except Exception as exc:
+        print(f"Queued question not read: {type(exc).__name__}", flush=True)
+        return final_text, False
+    if held is None:
+        return final_text, False
+    await _say(held["text"], channel, device)
+    if safety.cancelled.is_set():
+        return final_text, False
+    _emit(on_text, "delta", " " + held["text"])
+    tracks.mark_question_asked(held)
+    return f"{final_text} {held['text']}", True
+
+
 async def _answer_in_code(text, user_text, device, channel, tier, on_text, held, safety,
                           asked_choice=False, possible=True):
     """End a turn with words written by code, no model call. Used when the intent
@@ -1391,6 +1443,9 @@ async def _answer_in_code(text, user_text, device, channel, tier, on_text, held,
     heard = _Heard()
     await _deliver_tool_reply(text, channel, device, on_text, safety, heard, set())
     final_text = "" if safety.cancelled.is_set() else screen_text.for_display(text, channel)
+    if not heard.cut:
+        final_text, asked = await _ask_queued_question(final_text, channel, device, on_text, safety)
+        possible = possible or asked
     if held is not None and not safety.cancelled.is_set():
         held.flush(final_text)
     if asked_choice and final_text and not heard.cut and not safety.cancelled.is_set():
@@ -1422,6 +1477,9 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
     # An app turn gets its own timing_log row, with the same stages as a voice turn.
     timed = device == "app" and timing.begin_app_turn()
     reply_text = None
+    # Every change this turn makes is logged as said aloud (the Pi) or typed in
+    # the app's chat. The REST routes log as app.
+    origin_token = task_changes.ORIGIN.set("chat" if device == "app" else "voice")
     try:
         # His location, if the app sent one, lives for this turn only; see turn_location.
         with turn_location.for_turn(*(location or (None, None))), \
@@ -1436,6 +1494,7 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
         safety.cancelled.set()
         raise
     finally:
+        task_changes.ORIGIN.reset(origin_token)
         if timed:
             try:
                 if reply_text is None:
@@ -1496,6 +1555,19 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
             _log_app_turn(channel, None, SimpleNamespace(kind="refuse", text=refusal), 0.0)
         return await _answer_in_code(refusal, user_text, device, channel, tier, on_text,
                                      None, safety, possible=False)
+
+    # A few reads are answered and spoken by code (task_intent.code_read): "what's
+    # on my list" is today's tasks, where by voice the model asked which list.
+    read = None if safety.expected_confirmation else task_intent.code_read(user_text)
+    if read is not None and permits(registry.get(read[0]), tier):
+        if speculation is not None:
+            speculation.cancel()
+        # Logged like a model's tool call, so the turn's record (and the
+        # acceptance check "tool tasks_today was called") shows what was read.
+        answer = str(registry.call(*read))
+        log_tool_call(read[0], read[1], answer)
+        return await _answer_in_code(answer, user_text, device, channel, tier,
+                                     on_text, None, safety, possible=False)
 
     # Decide what this turn may change before the model sees any tool. A turn
     # that fails the cheap check gets no mutating tool at all.
@@ -2012,6 +2084,18 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     # returned is what the app shows, and the done event replaces the streamed
     # deltas with it, so the screen ends on the tidied reply.
     final_text = "" if safety.cancelled.is_set() else screen_text.for_display(final_text, channel)
+    # Every turn answers. Only an ignore (speech not meant for her), a dismiss
+    # or a cancelled turn may end in silence; a model reply that came back
+    # empty otherwise left voice turns with nothing spoken and no history row.
+    if not final_text and not ignored and not dismissed and not safety.cancelled.is_set():
+        final_text = EMPTY_REPLY
+        await _say(final_text, channel, device)
+        _emit(on_text, "delta", final_text)
+    if not ignored and not dismissed and not heard.cut:
+        final_text, asked = await _ask_queued_question(final_text, channel, device, on_text, safety)
+        if asked:
+            # His answer must reach the intent step, as after any question about a change.
+            safety.possible_change = True
     if held is not None and not safety.cancelled.is_set():
         held.flush(final_text)
 
@@ -2044,7 +2128,11 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     # facts about Lethanial, and speech not meant for Nova is not his to keep.
     if tier == "hokage" and not ignored and not safety.cancelled.is_set():
         memory_pass.notice_later(user_text, datetime.now(), remembered)
-    return TurnResult(text=final_text, dismissed=dismissed, ignored=ignored)
+    link = None
+    if "recommend" in called_tools and final_text:
+        import recommend
+        link = (recommend.pending() or {}).get("link")
+    return TurnResult(text=final_text, dismissed=dismissed, ignored=ignored, link=link)
 
 
 def ask_nova(user_text: str, device: str = "pi",

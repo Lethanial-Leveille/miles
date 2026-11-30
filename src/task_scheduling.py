@@ -63,6 +63,106 @@ class SchedulingResult:
     recurrence: str | None = None
     start_date: str | None = None
     about_timing: bool = True  # False when the reason is not about when the task runs
+    # ISO weekdays a repeating task runs on (7 is Sunday), or None for every day.
+    weekdays: tuple | None = None
+
+
+# ── Weekday repeats (migration 052) ──
+# "every Sunday", "on Thursdays", "every week on Monday", "weekdays",
+# "Mondays and Thursdays". A repeat on chosen days is stored as recurrence
+# 'daily' with weekdays, so the rest of the resolver reads the clause as
+# "every day" and the days travel beside it.
+
+_ONE_DAY = (r"(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|"
+            r"sat(?:urday)?|sun(?:day)?)")
+_DAY_LIST = rf"{_ONE_DAY}s?(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+|\s+or\s+){_ONE_DAY}s?)*"
+_WEEKDAY_REPEAT = re.compile(
+    rf"\b(?:(?:(?:every|each)\s+week\s+on|every|each)\s+(?P<every>{_DAY_LIST})"
+    rf"|on\s+(?P<on>{_DAY_LIST})"
+    rf"|(?P<plural>{_ONE_DAY}s(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+){_ONE_DAY}s)*)"
+    r"|(?:every\s+|on\s+)?(?P<group>weekdays|weekday|weekends|weekend))\b", re.I)
+_EVERY_WEEK = re.compile(r"\b(?:every|each|once a)\s+week\b|\bweekly\b", re.I)
+_UNSUPPORTED_REPEAT = re.compile(
+    r"\b(?:every\s+other|every\s+(?:two|2|three|3|four|4)\s+(?:weeks|days)|alternate|biweekly|"
+    r"fortnight\w*|monthly|every\s+month|each\s+month|once\s+a\s+month|yearly|annually|every\s+year|"
+    r"quarterly)\b", re.I)
+
+
+def _day_number(word):
+    word = word.casefold()
+    for number, name in enumerate(WEEKDAYS, 1):
+        if word.startswith(name[:3]):
+            return number
+    return None
+
+
+def weekday_repeat(text):
+    """(match, weekdays) for the first weekday repeat clause in text, or None.
+
+    weekdays is a sorted tuple of ISO days. "on Thursday" (no "every" and no
+    plural) is not a repeat: it names a single day. A list joined by
+    "or" is not a repeat either, since he did not say which."""
+    for found in _WEEKDAY_REPEAT.finditer(text or ""):
+        if found["group"]:
+            days = (1, 2, 3, 4, 5) if found["group"].casefold().startswith("weekday") else (6, 7)
+            return found, days
+        words = found["every"] or found["on"] or found["plural"]
+        if re.search(r"\bor\b", words, re.I):
+            return None
+        names = re.findall(_ONE_DAY + "s?", words, re.I)
+        if found["on"] and not all(name.casefold().endswith("s") for name in names):
+            # "on Monday and Wednesday" may mean this week's two days, so only
+            # "on Mondays and Wednesdays" (plural) or "every ..." repeats.
+            continue
+        days = sorted({_day_number(name) for name in names})
+        if None in days:
+            return None
+        return found, tuple(days)
+    return None
+
+
+def repeat_problem(text):
+    """The question for a repeat MILES cannot store, or None: every other
+    week and monthly ask, and "every week" with no day asks which day."""
+    if _UNSUPPORTED_REPEAT.search(text or ""):
+        return "I can only repeat a task every day or on days of the week. Which days do you want?"
+    if _EVERY_WEEK.search(text or "") and weekday_repeat(text) is None:
+        return "Which day of the week should it repeat on?"
+    return None
+
+
+def as_daily(text):
+    """text with its weekday repeat clause said as "every day", so the daily
+    rules (the title check, extra words, start days) read it unchanged."""
+    found = weekday_repeat(text)
+    if found is None:
+        return text
+    match, _ = found
+    return " ".join(f"{text[:match.start()]} every day {text[match.end():]}".split())
+
+
+def repeat_words(weekdays):
+    """How a repeat is said: "every day", "every Sunday", "every Monday and
+    Thursday", "every weekday"."""
+    if not weekdays or len(weekdays) == 7:
+        return "every day"
+    if tuple(weekdays) == (1, 2, 3, 4, 5):
+        return "every weekday"
+    if tuple(weekdays) == (6, 7):
+        return "every weekend day"
+    names = [WEEKDAYS[day - 1].capitalize() for day in weekdays]
+    if len(names) == 1:
+        return f"every {names[0]}"
+    return "every " + ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def repeat_label(weekdays):
+    """The Task object's repeat_label: "Daily", "Sundays", "Mon, Thu"."""
+    if not weekdays or len(weekdays) == 7:
+        return "Daily"
+    if len(weekdays) == 1:
+        return WEEKDAYS[weekdays[0] - 1].capitalize() + "s"
+    return ", ".join(WEEKDAYS[day - 1][:3].capitalize() for day in weekdays)
 
 
 # Words that say nothing about which task is meant. Short on purpose: "up",
@@ -157,6 +257,21 @@ def resolve_task_schedule(utterance, *, title, today, recurrence=None, starts=No
     command = _ADD.match(original)
     if not command or not title or not title.strip():
         return SchedulingResult("clarify", "I didn't catch the task. Say it again, like 'add call the bank'.", about_timing=False)
+    # A repeat on chosen days is read as "every day" by the rules below, with
+    # its days kept aside. Every other week and monthly are asked about.
+    problem = repeat_problem(original[command.end():])
+    if problem:
+        return SchedulingResult("clarify", problem)
+    repeat = weekday_repeat(original[command.end():])
+    if repeat is not None:
+        original = original[:command.end()] + as_daily(original[command.end():])
+        command = _ADD.match(original)
+        result = resolve_task_schedule(original, title=title, today=today, recurrence=recurrence,
+                                       starts=as_daily(starts) if starts else starts)
+        if result.outcome != "supported":
+            return result
+        return SchedulingResult("supported", recurrence="daily", start_date=result.start_date,
+                                weekdays=repeat[1] if len(repeat[1]) < 7 else None)
 
     # Mask quoted names and recognized media titles before examining clauses.
     body = original[command.end():]

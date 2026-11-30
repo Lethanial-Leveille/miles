@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from uuid import uuid4
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -53,6 +54,7 @@ import database
 import sessions
 import capture
 import tasks_view
+import task_changes
 # Imported for its side effect: registering the nightly_review session type.
 # Without it POST /sessions answers 400 for it and the timer has nothing to
 # open. Kept explicit, with this comment, because an unused looking import is
@@ -135,6 +137,8 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     response: str
     proposal_receipt: str | None = None
+    # A recommendation's verified link, {"url", "kind", "label"} (migration 053).
+    link: dict | None = None
 
 class SpeakRequest(BaseModel):
     text: str
@@ -266,7 +270,7 @@ def _app_chat_turn(body, user, **transport):
 @app.post("/chat", response_model=ChatResponse, response_model_exclude_none=True)
 def chat(body: ChatRequest, user: str = Depends(get_current_user)):
     result = _app_chat_turn(body, user)
-    return ChatResponse(response=result.text, proposal_receipt=result.proposal_receipt)
+    return ChatResponse(response=result.text, proposal_receipt=result.proposal_receipt, link=result.link)
 
 
 # How long the stream waits with nothing to send before writing a comment
@@ -302,6 +306,8 @@ async def chat_stream(body: ChatRequest, user: str = Depends(get_current_user)):
         try:
             result = _app_chat_turn(body, user, on_text=on_text, cancelled=cancelled, delivery=delivered)
             receipt = {"proposal_receipt": result.proposal_receipt} if result.proposal_receipt else {}
+            if result.link:
+                receipt["link"] = result.link
             on_text("done", result.text, **receipt)
         except HTTPException as exc:
             on_text("error", exc.detail)
@@ -641,9 +647,18 @@ class TaskCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=200)
-    where: Literal["today", "backlog", "daily"]
+    where: Literal["today", "backlog", "daily", "repeat"]
     due_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     start_date: Optional[str] = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    # Only with where "repeat": distinct ISO weekdays, 7 is Sunday (migration 052).
+    weekdays: Optional[list[int]] = None
+
+    @field_validator("weekdays", mode="before")
+    @classmethod
+    def distinct_weekdays(cls, weekdays):
+        if weekdays is not None and not tasks_view.weekdays_valid(weekdays):
+            raise ValueError("weekdays must be a non empty list of distinct days from 1 to 7")
+        return weekdays
 
     @field_validator("title", mode="before")
     @classmethod
@@ -655,6 +670,80 @@ def _task_http(exc: tasks_view.TaskError):
     return HTTPException(status_code=exc.status, detail=exc.detail)
 
 
+def _task_error(exc: tasks_view.TaskError):
+    """A TaskError as (status, body): detail plus any code, today, start date
+    or current Task it carries."""
+    error = {"detail": exc.detail}
+    if exc.code is not None:
+        error["code"] = exc.code
+    if exc.today is not None:
+        error["today"] = exc.today
+    if exc.start_date is not None:
+        error["start_date"] = exc.start_date
+    if exc.task is not None:
+        error["task"] = exc.task
+    return exc.status, error
+
+
+# ── Idempotency-Key (migration 052) ──
+# Every Tasks write accepts the header. A success is stored with its route and
+# body hash for 24 hours; the same key, route and body replays the stored
+# answer without acting again (and without the day guard, which already
+# passed). The same key with another route or body is 422 key_reused. A failure
+# stores nothing, so a retry after it runs again with every check.
+
+async def _idempotency(request: Request):
+    key = request.headers.get("Idempotency-Key")
+    if key is None:
+        return None
+    if not key.strip() or len(key) > 200:
+        raise HTTPException(status_code=422, detail="Idempotency-Key must be 1 to 200 characters")
+    raw = await request.body()
+    return key, f"{request.method} {request.url.path}", hashlib.sha256(raw).hexdigest()
+
+
+_KEY_LOCKS = {}                    # key -> [lock, requests using it]
+_KEY_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _key_lock(key):
+    """Serialize every request that carries one Idempotency-Key, so an overlapping
+    retry waits for the first attempt's receipt instead of missing it and running
+    the write a second time. The server is one process; the lock is per key."""
+    with _KEY_LOCKS_GUARD:
+        entry = _KEY_LOCKS.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _KEY_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _KEY_LOCKS.pop(key, None)
+
+
+def _keyed(idem, run):
+    """Run a write under its key. run returns (status, body)."""
+    if idem is None:
+        status_code, body = run()
+        return JSONResponse(status_code=status_code, content=body)
+    key, route, body_hash = idem
+    with _key_lock(key):
+        stored = database.stored_request(key)
+        if stored is not None:
+            stored_route, stored_hash, status_code, response = stored
+            if (stored_route, stored_hash) != (route, body_hash):
+                return JSONResponse(status_code=422, content={
+                    "detail": "That Idempotency-Key was used for another request", "code": "key_reused"})
+            return JSONResponse(status_code=status_code, content=json.loads(response))
+        status_code, body = run()
+        if 200 <= status_code < 300:
+            database.store_request(key, route, body_hash, status_code, json.dumps(body))
+    return JSONResponse(status_code=status_code, content=body)
+
+
 @app.get("/tasks/overview")
 def tasks_overview(days: int = Query(3, ge=1, le=7), user: str = Depends(get_current_user)):
     """The Tasks tab: today, the next days and the backlog. See docs/TASKS_CONTRACT.md."""
@@ -662,16 +751,21 @@ def tasks_overview(days: int = Query(3, ge=1, le=7), user: str = Depends(get_cur
 
 
 @app.post("/tasks", status_code=201)
-def create_task(body: TaskCreate, user: str = Depends(get_current_user)):
+def create_task(body: TaskCreate, user: str = Depends(get_current_user),
+                idem=Depends(_idempotency)):
     if body.due_date:
         try:
             date.fromisoformat(body.due_date)
         except ValueError:
             raise HTTPException(status_code=422, detail="due_date is not a real date")
-    try:
-        return {"task": tasks_view.create(body.title, body.where, body.due_date, body.start_date)}
-    except tasks_view.TaskError as exc:
-        raise _task_http(exc)
+
+    def run():
+        try:
+            return 201, {"task": tasks_view.create(body.title, body.where, body.due_date, body.start_date,
+                                                   body.weekdays)}
+        except tasks_view.TaskError as exc:
+            return _task_error(exc)
+    return _keyed(idem, run)
 
 
 def _unique_task_body(pairs):
@@ -681,65 +775,134 @@ def _unique_task_body(pairs):
     return body
 
 
-async def _task_action_day(request: Request, user: str = Depends(get_current_user)):
+async def _task_action_body(request: Request, keys):
+    """(day, assignment) from a complete or reopen body. keys are the optional
+    keys besides day this route accepts."""
     # Read raw bytes so explicit JSON null and malformed JSON cannot look like no body.
     raw = await request.body()
     if not raw:
-        return None
+        return None, None
     try:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_task_body)
         if body == {}:
-            return None
-        if not isinstance(body, dict) or set(body) != {"day"}:
+            return None, None
+        if not isinstance(body, dict) or "day" not in body or not set(body) <= {"day", *keys}:
             raise ValueError("Expected day")
         day = body["day"]
         if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
             raise ValueError("Expected YYYY-MM-DD")
         date.fromisoformat(day)
+        assignment = body.get("assignment")
+        if "assignment" in body and not isinstance(assignment, str):
+            raise ValueError("Expected a string assignment")
     except (ValueError, RecursionError):
         raise HTTPException(status_code=422, detail="Expected a valid day in YYYY-MM-DD form") from None
-    return day
+    return day, assignment
 
 
-def _apply_task_action(task_id, day, *, complete):
+async def _complete_body(request: Request, user: str = Depends(get_current_user)):
+    return await _task_action_body(request, {"assignment"})
+
+
+async def _reopen_body(request: Request, user: str = Depends(get_current_user)):
+    return await _task_action_body(request, set())
+
+
+def _apply_task_action(task_id, day, *, complete, assignment=None):
     if day is None:
         action = "complete" if complete else "reopen"
         logging.getLogger("uvicorn.error").info("Legacy Tasks %s for task %s", action, task_id)
+    log = {}
     try:
-        today, task = tasks_view.apply_completion(task_id, day, complete=complete)
+        today, task = tasks_view.apply_completion(task_id, day, complete=complete, assignment=assignment,
+                                                  log=log)
     except tasks_view.TaskError as exc:
-        error = {"detail": exc.detail}
-        if exc.code is not None:
-            error["code"] = exc.code
-        if exc.today is not None:
-            error["today"] = exc.today
-        if exc.start_date is not None:
-            error["start_date"] = exc.start_date
-        return JSONResponse(status_code=exc.status, content=error)
+        return _task_error(exc)
     if complete:
-        return {"completed": True, "day": today, "task": task}
-    return {"task": task}
+        if log.get("track_note"):
+            # The Tasks tab cannot ask it, so his next chat or voice turn does.
+            import tracks
+            tracks.queue_question(log["track_note"], task_id, today)
+        return 200, {"completed": True, "day": today, "task": task, "change_id": log.get("change_id")}
+    return 200, {"task": task, "change_id": log.get("change_id")}
 
 
 @app.post("/tasks/{task_id}/complete")
-def finish_task(task_id: int, day: Optional[str] = Depends(_task_action_day)):
-    return _apply_task_action(task_id, day, complete=True)
+def finish_task(task_id: int, body=Depends(_complete_body), idem=Depends(_idempotency)):
+    day, assignment = body
+    return _keyed(idem, lambda: _apply_task_action(task_id, day, complete=True, assignment=assignment))
 
 
 @app.post("/tasks/{task_id}/reopen")
-def reopen_task(task_id: int, day: Optional[str] = Depends(_task_action_day)):
-    return _apply_task_action(task_id, day, complete=False)
+def reopen_task(task_id: int, body=Depends(_reopen_body), idem=Depends(_idempotency)):
+    day, _ = body
+    return _keyed(idem, lambda: _apply_task_action(task_id, day, complete=False))
 
 
 @app.post("/tasks/{task_id}/backlog")
-def task_to_backlog(task_id: int, user: str = Depends(get_current_user)):
+def task_to_backlog(task_id: int, user: str = Depends(get_current_user), idem=Depends(_idempotency)):
     """Clears the day and must do, and removes the MILES block through the
     guarded MILES only delete (nightly_review._remove_block_of)."""
+    def run():
+        try:
+            log = {}
+            with task_changes.origin("app"):
+                task = tasks_view.to_backlog(task_id, nightly_review._remove_block_of,
+                                             nightly_review.drop_from_open_reviews, log=log)
+                return 200, {"task": task, "change_id": log.get("change_id")}
+        except tasks_view.TaskError as exc:
+            return _task_error(exc)
+    return _keyed(idem, run)
+
+
+async def _json_body(request: Request, user: str = Depends(get_current_user)):
+    """The raw JSON object of a PATCH, with duplicate keys refused, so the whole
+    body is checked by tasks_view.validate_patch before any lookup."""
+    raw = await request.body()
     try:
-        return {"task": tasks_view.to_backlog(task_id, nightly_review._remove_block_of,
-                                                      nightly_review.drop_from_open_reviews)}
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_task_body)
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=422, detail="Expected a JSON object") from None
+
+
+@app.patch("/tasks/{task_id}")
+def edit_task_route(task_id: int, body=Depends(_json_body), idem=Depends(_idempotency)):
+    """Title, day, due date, weekdays, or repeat false. See docs/TASKS_CONTRACT.md."""
+    try:
+        tasks_view.validate_patch(body)
     except tasks_view.TaskError as exc:
-        raise _task_http(exc)
+        status_code, error = _task_error(exc)
+        return JSONResponse(status_code=status_code, content=error)
+
+    def run():
+        try:
+            return 200, tasks_view.patch(task_id, body)
+        except tasks_view.TaskError as exc:
+            return _task_error(exc)
+    return _keyed(idem, run)
+
+
+@app.delete("/tasks/{task_id}")
+def delete_task_route(task_id: int, user: str = Depends(get_current_user), idem=Depends(_idempotency)):
+    """Archives the task, keeping its history; undoable."""
+    def run():
+        try:
+            return 200, tasks_view.delete(task_id)
+        except tasks_view.TaskError as exc:
+            return _task_error(exc)
+    return _keyed(idem, run)
+
+
+@app.post("/tasks/changes/{change_id}/undo")
+def undo_task_change(change_id: int, user: str = Depends(get_current_user), idem=Depends(_idempotency)):
+    """Undo one change the app made or saw, if it is still the newest one."""
+    def run():
+        try:
+            with task_changes.origin("app"):
+                return 200, tasks_view.undo(change_id)
+        except task_changes.UndoRefused as exc:
+            return exc.status, {"detail": exc.said, "code": exc.code}
+    return _keyed(idem, run)
 
 
 # ── Sessions ──

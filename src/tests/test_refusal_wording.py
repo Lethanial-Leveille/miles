@@ -37,7 +37,7 @@ def test_unsupported_timing_asks_when_and_offers_only_what_voice_can_do(db):
 @pytest.mark.parametrize("said, target, timing", [
     ("add call the bank at dawn", "call the bank", "at dawn"),
     ("add review next week", "review", ""),
-    ("add reading every Tuesday", "reading", "every Tuesday"),
+    ("add reading every other Tuesday", "reading", "every other Tuesday"),
     ("add reading every day by Friday", "reading", "every day"),
     ("add reading every day at 5 pm", "reading", "every day"),
     ("add reading every day starting nonsense", "reading", "every day starting nonsense"),

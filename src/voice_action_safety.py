@@ -10,7 +10,8 @@ from threading import Event
 from task_scheduling import same_title
 from tools import Permission, ToolError, permits
 
-GUARDED = {"task_add", "task_complete", "archive_task", "task_skip_today", "list_add", "list_check"}
+GUARDED = {"task_add", "task_complete", "archive_task", "task_skip_today", "list_add", "list_check",
+           "task_rename", "task_move", "task_undo", "task_repeat_edit"}
 CONFIRM = "confirm_pending_action"
 PARALLEL_READS = {"get_weather", "tasks_today", "list_show"}
 REFUSED = "Nothing was changed. I couldn't make sense of that request. Please say it again."
@@ -259,7 +260,7 @@ def _intent_matches(name, args, utterance):
         match = _ADD_REQUEST.fullmatch(text)
         if not match or _OTHER_ADD.match(text):
             return False
-        title = re.sub(r" (?:to|on) (?:my|the) (?:tasks|to do list)$", "", match[2])
+        title = re.sub(r" (?:to|on|onto) (?:my|the) (?:tasks|task list|to do list|todo list|list)$", "", match[2])
         title, count = re.subn(r"\s+(?:as a daily task|every day|each day|daily)$", "", title)
         quoted = (title.startswith('"') and title.endswith('"')
                   or title.startswith("“") and title.endswith("”"))
@@ -269,6 +270,10 @@ def _intent_matches(name, args, utterance):
                 and bool(count or match[1]) == (args.get("recurrence") == "daily")
                 and same_title(title, str(args["task"]))
                 and (quoted or not _NO_TIME.search(title) or _MEDIA_TITLE.fullmatch(title)))
+    if name not in _PREFIX:
+        # The edit tools (rename, move, undo, repeat) run only under a validated
+        # intent gate; without one there is no utterance rule that allows them.
+        return False
     target = _normalized(args["task"] if "task" in args else args["item"])
     if not target:
         return False

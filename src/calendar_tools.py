@@ -48,6 +48,7 @@ from runtime_profile import headless, refuse_live
 import calendar_roles
 import evallo_filter
 import pending_action
+import task_changes
 from parsing import words_for_number
 from tools import Permission, tool
 
@@ -1210,11 +1211,30 @@ _recent_changes = {}
 
 def _record_change(verb, title, reverse):
     """Everything changed on one turn is one change, so a whole plan or batch
-    undoes together while an earlier, separate change is left alone."""
+    undoes together while an earlier, separate change is left alone.
+
+    The first step of a change also logs one row in the change log (task_changes,
+    kind calendar), so "undo that" after a calendar change reaches this undo and
+    an undo of an older task change stops at it. The row only points here: the
+    steps themselves live in this process, and a restart loses them."""
     turn = pending_action.current_turn()
     if _recent_changes.get("turn") != turn:
-        _recent_changes.update(turn=turn, at=time.monotonic(), steps=[])
+        _recent_changes.update(turn=turn, at=time.monotonic(), steps=[], change_id=_log_change(title))
     _recent_changes["steps"].append(((verb, title), reverse))
+    # Every callback that adds a step belongs to the one logged change, not just
+    # the first, so a confirmation of several steps adds no summary row above it.
+    task_changes.mark_logged()
+
+
+def _log_change(title):
+    try:
+        return task_changes.log_summary("calendar", f"the calendar change to {title}", undoable=True)
+    except Exception as exc:
+        # The calendar write already happened; a log failure must not undo it
+        # or hide it. Undo then has no row for it, which it reports as nothing
+        # to undo rather than reaching past it.
+        print(f"Calendar change not logged: {type(exc).__name__}", flush=True)
+        return None
 
 
 # What a deleted event needs to come back as itself. Not attendees or
@@ -1980,9 +2000,35 @@ def rename_calendar_events(find, replace_with, time_min=None, time_max=None, now
     min_tier="hokage",
 )
 def undo_last_change():
+    change_id = _recent_changes.get("change_id")
+    said = _undo_steps()
+    if said is None:
+        raise LookupError("nothing was changed in the last thirty minutes to undo")
+    if change_id is not None:
+        # Called directly by the model: its change log row is undone too, so the
+        # next "undo" looks past it.
+        try:
+            task_changes.mark_undone(change_id)
+        except Exception:
+            print("Calendar undo not marked in the change log.", flush=True)
+    pending_action.announce(said)
+    return said
+
+
+def undo_change(change_id):
+    """Undo the held calendar change if it is the one the change log row names.
+    None when it is not held any more (a restart, or past 30 minutes)."""
+    if change_id is None or _recent_changes.get("change_id") != change_id:
+        return None
+    return _undo_steps()
+
+
+def _undo_steps():
+    """Reverse the held steps and return what was said, or None when nothing
+    is held from the last thirty minutes."""
     steps = _recent_changes.get("steps") or []
     if not steps or time.monotonic() - _recent_changes.get("at", 0) > _UNDO_WINDOW_S:
-        raise LookupError("nothing was changed in the last thirty minutes to undo")
+        return None
     done, failed = {}, []
     # Newest first, so two changes to the same event unwind in the right order.
     for (verb, title), reverse in reversed(steps):
@@ -1997,6 +2043,4 @@ def undo_last_change():
                  for verb, titles in done.items()]
     if failed:
         sentences.append(f"Could not undo: {'; '.join(failed)}.")
-    said = " ".join(sentences)
-    pending_action.announce(said)
-    return said
+    return " ".join(sentences)

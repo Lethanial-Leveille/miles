@@ -61,6 +61,16 @@ def forget_last_exchange():
     brain._last_exchange.clear()
 
 
+@pytest.fixture(autouse=True)
+def forget_queued_question():
+    """A Tasks tab check off's question waits in process memory; no test inherits another's."""
+    import tracks
+
+    tracks._QUEUED["question"] = None
+    yield
+    tracks._QUEUED["question"] = None
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     """Point database.py at a throwaway sqlite file for the duration of one

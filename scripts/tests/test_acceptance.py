@@ -1169,7 +1169,7 @@ class ScenarioFiles(unittest.TestCase):
     def test_every_scenario_id_is_in_one_file_and_the_default_is_all_of_them_core_first(self):
         files = scenarios.default_files()
         self.assertEqual(files[0], scenarios.CORE_FILE)
-        self.assertEqual({f.name for f in files}, {"core.toml", "tasks.toml", "claims.toml", "followups.toml"})
+        self.assertEqual({f.name for f in files}, {"core.toml", "tasks.toml", "claims.toml", "followups.toml", "tracks.toml"})
         ids = [s.id for s in scenarios.load_all(files)]
         self.assertEqual(len(ids), len(set(ids)))
 
@@ -1459,3 +1459,11 @@ class FinalDrain(unittest.TestCase):
         # the setup drain, then the final one, and only then the stop
         self.assertEqual(len(drains), 3)
         self.assertEqual(drains[1:], [5, "stopped"])
+
+
+class VoiceFlags(unittest.TestCase):
+    def test_voice_turns_are_opened_the_way_voice_main_opens_them(self):
+        # The instance imports the app only inside main(), so this import is cheap.
+        from acceptance import instance
+        self.assertEqual(instance.voice_flags(False), {"named": True, "followup": False})
+        self.assertEqual(instance.voice_flags(True), {"named": False, "followup": True})

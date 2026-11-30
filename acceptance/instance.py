@@ -20,6 +20,11 @@ import sys
 from pathlib import Path
 
 
+def voice_flags(followup):
+    """How voice_main opens a turn: by name first, then in the follow up window."""
+    return {"named": not followup, "followup": bool(followup)}
+
+
 def main():
     root = Path(os.environ["ACCEPT_ROOT"])
     expected_db = os.environ["MILES_DB_PATH"]
@@ -84,7 +89,11 @@ def main():
         # The same call voice_main makes: device and channel are the defaults
         # (pi, voice), so the reply goes through the speech consumer, which is
         # stubbed to record what would have been spoken.
-        result = brain.ask_nova(body.message, followup=body.followup)
+        # The first turn is opened with the wake word, as in voice_main
+        # (named=True), and a later one is heard in the follow up window. With
+        # neither, the model saw a message marked as nothing and could take an
+        # ordinary request for room talk and call ignore, which answers nothing.
+        result = brain.ask_nova(body.message, **voice_flags(body.followup))
         return {"text": result.text}
 
     @router.get("/warm")

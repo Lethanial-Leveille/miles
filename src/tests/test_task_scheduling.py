@@ -35,12 +35,13 @@ def test_supported_phrases_store_only_the_verified_day(text, title, starts, firs
 
 @pytest.mark.parametrize(("text", "starts", "outcome"), [
     ("Add reading every day starting next week", None, "reject"),
-    ("Add reading on Mondays and Wednesdays", None, "reject"),
+    # Weekday repeats are supported since migration 052; every other week asks.
+    ("Add reading every other Monday", None, "clarify"),
     ("Add reading on Monday and Wednesday", None, "reject"),
-    ("Add reading every other day", None, "reject"),
+    ("Add reading every other day", None, "clarify"),
     ("Add reading twice a week", None, "reject"),
-    ("Add reading weekdays only", None, "reject"),
-    ("Add reading monthly", None, "reject"),
+    ("Add reading weekdays only", None, "clarify"),
+    ("Add reading monthly", None, "clarify"),
     ("Add reading daily starting Monday at five", "Monday", "reject"),
     ("Add reading daily starting February 30", "February 30", "reject"),
     ("Add reading daily starting 2027-11-26", "2027-11-26", "reject"),

@@ -32,11 +32,12 @@ from runtime_profile import headless
 import anthropic
 
 import database
+import task_changes
 import push
 import session_schedule
 from database import effective_tier, log_tool_call, task_day
 from session_types import begin_turn, end_turn, get_type, all_types
-from tools import ToolNotice, permits
+from tools import Permission, ToolNotice, permits
 
 # Rounds a single turn may take. The review reads today, updates several
 # statuses, reads the week, creates tasks and schedules blocks, and the model
@@ -361,8 +362,14 @@ def _run_tools(session_type, tool_uses, model, tier):
                           f"{tier}. Say you are not allowed to do that.")
                 is_error = True
             else:
-                output = registry.call(block.name, dict(block.input))
+                is_write = spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
+                with task_changes.tool_call(
+                        (block.name, dict(block.input)) if is_write else None) as call:
+                    output = registry.call(block.name, dict(block.input))
                 is_error = False
+                if spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE):
+                    # The change log covers the session tools too; see task_changes.
+                    task_changes.log_tool_write(block.name, dict(block.input), call)
         except ToolNotice as exc:
             output = str(exc)
             is_error = True
@@ -637,9 +644,14 @@ def expire_chat_receipts_daily(now):
         return
     try:
         erased, failed, deleted = database.expire_chat_requests(now)
+        # The undo log keeps a week and the stored REST answers a day
+        # (migration 052); the same daily run clears both.
+        changes = task_changes.expire()
+        keys = database.expire_request_keys()
         with open(marker, "w") as handle:
             handle.write(day)
-        print(f"chat receipts: {erased} erased, {failed} failed, {deleted} deleted", flush=True)
+        print(f"chat receipts: {erased} erased, {failed} failed, {deleted} deleted; "
+              f"task changes: {changes} deleted; request keys: {keys} deleted", flush=True)
     except Exception as exc:
         print(f"chat receipt cleanup failed: {exc}", flush=True)
 

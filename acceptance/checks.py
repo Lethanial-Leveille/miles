@@ -18,6 +18,9 @@ IGNORED_TABLES = frozenset({
     "chat_request_receipts", "wake_log", "retrieval_log", "schema_version",
     "memories", "memories_fts", "memory_embeddings", "memory_pair_dismissals",
     "presence_log", "presence_energy", "phone_presence",
+    # The change log and stored REST answers (migration 052) are bookkeeping
+    # beside every write; the task tables themselves stay watched.
+    "task_changes", "request_keys",
 })
 
 # Words that open a reply claiming something was done. The harness keeps its

@@ -31,6 +31,7 @@ Say "Hey Nova." Nova acknowledges, records until you stop talking, transcribes i
 * **"Wait, go back."** said over her stops her mid sentence, and what you said is answered next.
 * **"Set a timer for fifteen minutes."** is recognised and answered on the Pi without calling Claude at all.
 * **"Remind me to push my code at nine pm."**
+* **"I'm on chapter four."** His reading routines are tracks: the day's Proverbs, a Bible rotation with its overview videos, the main book chapter by chapter, weekly shows. Checking one off moves it on, "switch science to Show B" swaps a slot, and "recommend a book" picks one from the category he has gone longest without, with links checked in code.
 
 ---
 
@@ -262,8 +263,10 @@ Live at `https://miles.lethanial.com`.
 | `/lists/items/{item_id}/check`, `/lists/items/{item_id}/uncheck` | POST | Yes |
 | `/tasks/today` | GET | Yes |
 | `/tasks/overview` | GET, today, the next days, the backlog and upcoming daily tasks | Yes |
-| `/tasks` | POST, add a task to today, the backlog or a daily schedule with an optional first day | Yes |
+| `/tasks` | POST, add a task to today, the backlog, a daily schedule with an optional first day, or chosen weekdays | Yes |
 | `/tasks/{task_id}/complete`, `/tasks/{task_id}/reopen`, `/tasks/{task_id}/backlog` | POST | Yes |
+| `/tasks/{task_id}` | PATCH the title, day, due date or weekdays, or stop a repeat; DELETE archives it | Yes |
+| `/tasks/changes/{change_id}/undo` | POST, undo the newest task change within thirty minutes | Yes |
 | `/sessions`, `/sessions/{session_id}` | GET, POST | Yes |
 | `/sessions/{session_id}/turns` | POST, server sent events | Yes |
 | `/sessions/{session_id}/close` | POST | Yes |

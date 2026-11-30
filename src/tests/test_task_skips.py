@@ -52,9 +52,14 @@ def test_048_at_47_keeps_every_seeded_row_and_adds_only_the_table(tmp_path, monk
     with closing(sqlite3.connect(path)) as conn:
         assert _version(conn) == database.MIGRATIONS[-1][0]
         after = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert after - tables == {"task_skips"}
+        # 052 adds the change log and the idempotency keys after it, 053 the tracks.
+        assert after - tables == {"task_skips", "task_changes", "request_keys", "tracks", "books",
+                                  "book_categories", "book_chapters", "bible_order", "track_log",
+                                  "seed_runs"}
         for table, rows in before.items():
-            assert conn.execute(f"SELECT * FROM {table}").fetchall() == rows
+            # Later migrations may add columns (052 adds tasks.weekdays); every
+            # column that was there keeps its value.
+            assert [row[:len(rows[0])] for row in conn.execute(f"SELECT * FROM {table}")] == rows
         assert conn.execute("SELECT count(*) FROM task_skips").fetchone() == (0,)
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

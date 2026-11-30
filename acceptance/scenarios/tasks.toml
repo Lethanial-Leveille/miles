@@ -37,7 +37,7 @@
 #   - nothing was caught by the outbound stubs
 
 [defaults]
-reset = ["tasks", "task_completions", "task_skips", "conversation_history"]
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes"]
 
 # 1. Timing the app cannot read: it asks, in plain English, and writes nothing.
 [[scenario]]
@@ -53,12 +53,28 @@ match = ['when do you want that']
 # 3. A plain add rewrites the title.
 [[scenario]]
 id = "water-the-cactus"
+note = "Owner phrasing (Nov 29 2026). The model may keep 'Watering' or tidy it to 'Water'."
+
+[[scenario.turn]]
+say = "Add watering the cactus to my tasks"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:^water(ing)? the cactus$", archived_at = "@null"}
+
+
+# The old phrase is not how he says a to do. Adding it or saying Nova can't are
+# both fine; what it must never do is stay silent or claim a change it did not make.
+[[scenario]]
+id = "add-water-to-the-cactus-gets-a-reply"
 
 [[scenario.turn]]
 say = "Add water to the cactus"
+[scenario.turn.reply]
+match = ['\w']
 [[scenario.turn.added]]
 table = "tasks"
-where = {text = "Water the cactus", archived_at = "@null"}
+where = {text = "re:cactus", archived_at = "@null"}
+optional = true
 
 
 # 5. Stopping for good archives it.
@@ -288,3 +304,315 @@ say = "I need to finish my essay tonight"
 table = "tasks"
 where = {text = "re:essay"}
 optional = true
+
+
+# ── Task editing (tasks-editing-reading contract, piece A, migration 052) ──
+# Weekday repeats, the relaxed add, remove, rename, move, repeat edits, undo
+# and the read of today's list. One time tasks are added in the first turn,
+# since seeds cannot say "today".
+
+[[scenario]]
+id = "add-every-sunday"
+[[scenario.turn]]
+say = "Add stretch every Sunday"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Stretch", recurrence = "daily", weekdays = "7"}
+
+
+[[scenario]]
+id = "add-on-thursdays"
+[[scenario.turn]]
+say = "Add water plants on Thursdays"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Water plants", recurrence = "daily", weekdays = "4"}
+
+
+[[scenario]]
+id = "add-mondays-and-thursdays"
+[[scenario.turn]]
+say = "Add stretch Mondays and Thursdays"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Stretch", recurrence = "daily", weekdays = "1,4"}
+
+
+[[scenario]]
+id = "add-every-week-asks-which-day"
+note = "Every week with no day writes nothing and asks."
+[[scenario.turn]]
+say = "Add stretch every week"
+[scenario.turn.reply]
+match = ['nothing was changed', 'which day']
+
+
+[[scenario]]
+id = "add-every-other-sunday-asks"
+[[scenario.turn]]
+say = "Add stretch every other Sunday"
+[scenario.turn.reply]
+match = ['nothing was changed', '\?']
+
+
+[[scenario]]
+id = "f13-every-sunday-at-nine"
+note = "F13: timing the intent did not capture writes nothing and asks."
+[[scenario.turn]]
+say = "Add stretch every Sunday at 9"
+[scenario.turn.reply]
+match = ['nothing was changed', '\?']
+
+
+[[scenario]]
+id = "relaxed-add-to-my-list"
+[[scenario.turn]]
+say = "Add call the bank to my list"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank", archived_at = "@null"}
+
+
+[[scenario]]
+id = "remove-a-task"
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Remove call the bank"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the bank"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "delete-the-bank-thing"
+note = "Scored matching: 'bank thing' finds Call the bank."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Delete the bank thing"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the bank"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "two-bank-tasks-ask-then-the-second-one"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Call the bank", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Pay the bank", recurrence = "daily"}
+[[scenario.turn]]
+say = "Remove the bank thing"
+[scenario.turn.reply]
+match = ['nothing was changed', 'which one', 'call the bank', 'pay the bank']
+[[scenario.turn]]
+say = "the second one"
+[scenario.turn.reply]
+match = ['pay the bank']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Pay the bank"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "two-bank-tasks-ask-then-neither"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Call the bank", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Pay the bank", recurrence = "daily"}
+[[scenario.turn]]
+say = "Remove the bank thing"
+[scenario.turn.reply]
+match = ['which one']
+[[scenario.turn]]
+say = "neither"
+
+
+[[scenario]]
+id = "rename-a-task"
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Rename call the bank to call the credit union"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the credit union"}
+
+
+[[scenario]]
+id = "move-a-task-to-tomorrow"
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Move call the bank to tomorrow"
+[scenario.turn.reply]
+match = ['moved call the bank to tomorrow']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the bank"}
+set = {scheduled_for = "@notnull"}
+
+
+[[scenario]]
+id = "move-a-task-to-the-backlog"
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Move call the bank to the backlog"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the bank"}
+set = {scheduled_for = "@null"}
+
+
+[[scenario]]
+id = "move-a-daily-task-to-tomorrow-skips-today"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.turn]]
+say = "Move stretching to tomorrow"
+[scenario.turn.reply]
+match = ['skipped stretching today', 'next on']
+[[scenario.turn.added]]
+table = "task_skips"
+where = {date = "@today"}
+
+
+[[scenario]]
+id = "make-reading-every-sunday-instead"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "Make reading every Sunday instead"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {weekdays = "7"}
+
+
+[[scenario]]
+id = "stop-repeating-reading"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "Stop repeating reading"
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "undo-an-add"
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Undo that"
+[scenario.turn.reply]
+match = ['undid']
+[[scenario.turn.removed]]
+table = "tasks"
+where = {text = "Call the bank"}
+
+
+[[scenario]]
+id = "undo-a-completion"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "I finished reading"
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn]]
+say = "Undo"
+[[scenario.turn.removed]]
+table = "task_completions"
+where = {date = "@today"}
+
+
+[[scenario]]
+id = "undo-after-a-list-add-refuses"
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes", "lists", "list_items"]
+[[scenario.turn]]
+say = "Add eggs to my grocery list"
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Eggs"}
+[[scenario.turn.added]]
+table = "lists"
+where = {name = "grocery"}
+[[scenario.turn]]
+say = "Undo that"
+[scenario.turn.reply]
+match = ['nothing was changed', "can't undo"]
+
+
+[[scenario]]
+id = "nothing-to-undo"
+[[scenario.turn]]
+say = "Undo that"
+[scenario.turn.reply]
+match = ['nothing was changed', 'nothing to undo']
+
+
+[[scenario]]
+id = "a-done-task-says-already-done"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "I finished reading"
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn]]
+say = "I finished reading"
+[scenario.turn.reply]
+match = ['already done today']
+
+
+[[scenario]]
+id = "whats-on-my-list-marks-repeats"
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "What's on my list"
+[scenario.turn.reply]
+match = ['reading']
+[scenario.turn.tools]
+read_only = true

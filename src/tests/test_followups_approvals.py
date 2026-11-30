@@ -528,9 +528,12 @@ def test_heartbeat_and_job_report_accept_the_new_names(client, agent, monkeypatc
 
 
 def test_follow_ups_add_no_migration(db):
-    # Follow ups add no migration: the schema is main's (51 since the timing columns).
+    # Follow ups add no migration of their own: the schema is whatever main's
+    # latest migration is (51 when they shipped, 53 since task editing and
+    # tracks), and no migration is named for them.
     conn = sqlite3.connect(database.DB_PATH)
-    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 51
+    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == database.MIGRATIONS[-1][0]
+    assert not any("follow" in step.__name__ for _, step in database.MIGRATIONS)
 
 
 # ── review fixes: one transaction for Yes, one winner per claim, one push in flight ──

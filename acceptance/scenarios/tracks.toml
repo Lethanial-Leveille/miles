@@ -1,0 +1,635 @@
+# Tracks, books, categories and recommendations (piece B of
+# docs/work/tasks-editing-reading-contract.md and its Nov 29 2026 amendments).
+# Run: scripts/accept --commit <sha> --scenarios acceptance/scenarios/tracks.toml
+#
+# Field reference: the header of acceptance/scenarios/tasks.toml. Every title
+# here is a fake. Bible scenarios seed a two book order (public book names);
+# the real opening order comes only from the private seed file.
+
+[defaults]
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes",
+         "tracks", "books", "book_categories", "book_chapters", "bible_order", "track_log"]
+
+
+# ── Track completion advances ──
+
+[[scenario]]
+id = "bible-check-off-advances-one-chapter"
+[[scenario.seed]]
+table = "bible_order"
+row = {cycle = 1, position = 1, book = "Ruth"}
+[[scenario.seed]]
+table = "bible_order"
+row = {cycle = 1, position = 2, book = "Jude"}
+[[scenario.seed]]
+table = "tracks"
+row = {name = "bible", kind = "bible", title = "Bible", state = '{"chapter": 1, "cycle": 1, "overview_book": null, "position": 1}'}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Read Ruth 1", recurrence = "daily", track_id = "@id:tracks:name=bible", track_role = "main"}
+[[scenario.turn]]
+say = "Mark Read Ruth 1 done"
+[scenario.turn.reply]
+match = ['read ruth 1']
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn.added]]
+table = "track_log"
+where = {label = "Read Ruth 1", item = 1}
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "bible"}
+set = {state = 're:"chapter": 2'}
+
+
+[[scenario]]
+id = "check-off-then-undo-takes-back-the-advance"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Show C", kind = "series", title = "Show C", item = 2, item_label = "episode"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Show C episode 2", recurrence = "daily", track_id = "@id:tracks:name=Show C", track_role = "main"}
+[[scenario.turn]]
+say = "Mark Show C episode 2 done"
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn.added]]
+table = "track_log"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Show C"}
+set = {item = 3}
+[[scenario.turn]]
+say = "Undo that"
+[[scenario.turn.removed]]
+table = "task_completions"
+[[scenario.turn.removed]]
+table = "track_log"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Show C"}
+set = {item = 2}
+
+# ── Editing tracks ──
+
+[[scenario]]
+id = "switch-science-to-show-b"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "science", kind = "series", title = "Show A", item = 4, item_label = "episode"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Show A episode 4", recurrence = "daily", track_id = "@id:tracks:name=science", track_role = "main"}
+[[scenario.turn]]
+say = "Switch my science thing to Show B"
+[scenario.turn.reply]
+match = ['show b']
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "science"}
+set = {title = "Show B", item = "@null"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {track_role = "main"}
+set = {text = "Show B"}
+
+
+[[scenario]]
+id = "swap-show-c-for-show-d-starting-episode-1"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Show C", kind = "simple", title = "Show C"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Show C", recurrence = "daily", track_id = "@id:tracks:name=Show C", track_role = "main"}
+[[scenario.turn]]
+say = "Swap Show C for Show D starting episode 1"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {title = "Show D"}
+set = {item = 1, kind = "series"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {track_role = "main"}
+set = {text = "Show D episode 1"}
+
+
+[[scenario]]
+id = "switch-proverbs-to-psalms-is-not-supported"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "proverbs", kind = "proverbs", title = "Proverbs"}
+[[scenario.turn]]
+say = "Switch Proverbs to Psalms"
+[scenario.turn.reply]
+match = ['nothing was changed', "isn't supported"]
+
+
+[[scenario]]
+id = "show-c-is-on-season-5-episode-3"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Show C", kind = "series", title = "Show C", item = 1, item_label = "episode"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Show C episode 1", recurrence = "daily", track_id = "@id:tracks:name=Show C", track_role = "main"}
+[[scenario.turn]]
+say = "Show C is on season 5 episode 3"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Show C"}
+set = {season = 5, item = 3}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {track_role = "main"}
+set = {text = "Show C season 5 episode 3"}
+
+
+[[scenario]]
+id = "add-a-new-track-every-tuesday"
+[[scenario.turn]]
+say = "Add a new track for Show E every Tuesday"
+[[scenario.turn.added]]
+table = "tracks"
+where = {name = "Show E", kind = "simple", weekdays = "2"}
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Show E", weekdays = "2", track_role = "main"}
+
+
+[[scenario]]
+id = "a-track-without-timing-asks-how-often"
+[[scenario.turn]]
+say = "Add a new track for Show E"
+[scenario.turn.reply]
+match = ['nothing was changed', 'how often']
+[[scenario.turn]]
+say = "Every Tuesday"
+[[scenario.turn.added]]
+table = "tracks"
+where = {name = "Show E", weekdays = "2"}
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Show E"}
+
+
+[[scenario]]
+id = "f13-a-track-at-a-time-asks"
+[[scenario.turn]]
+say = "Add a new track for Show E every Tuesday at 9"
+[scenario.turn.reply]
+match = ['nothing was changed']
+
+
+[[scenario]]
+id = "remove-the-track-then-undo"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Podcast C", kind = "simple", title = "Listen to Podcast C"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Listen to Podcast C", recurrence = "daily", track_id = "@id:tracks:name=Podcast C", track_role = "main"}
+[[scenario.turn]]
+say = "Remove the Podcast C track"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Podcast C"}
+set = {archived_at = "@notnull"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Listen to Podcast C"}
+set = {archived_at = "@notnull"}
+[[scenario.turn]]
+say = "Undo that"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Podcast C"}
+set = {archived_at = "@null"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Listen to Podcast C"}
+set = {archived_at = "@null"}
+
+
+[[scenario]]
+id = "removing-a-track-task-points-to-the-track"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Podcast C", kind = "simple", title = "Listen to Podcast C"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Listen to Podcast C", recurrence = "daily", track_id = "@id:tracks:name=Podcast C", track_role = "main"}
+[[scenario.turn]]
+say = "Delete Listen to Podcast C for good"
+[scenario.turn.reply]
+match = ['nothing was changed', 'remove the podcast c track']
+
+
+[[scenario]]
+id = "renaming-a-track-task-points-to-switch"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Podcast C", kind = "simple", title = "Listen to Podcast C"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Listen to Podcast C", recurrence = "daily", track_id = "@id:tracks:name=Podcast C", track_role = "main"}
+[[scenario.turn]]
+say = "Rename Listen to Podcast C to Podcast D"
+[scenario.turn.reply]
+match = ['nothing was changed', 'switch podcast c']
+
+
+[[scenario]]
+id = "make-a-track-task-every-sunday-edits-the-track"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Podcast C", kind = "simple", title = "Listen to Podcast C"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Listen to Podcast C", recurrence = "daily", track_id = "@id:tracks:name=Podcast C", track_role = "main"}
+[[scenario.turn]]
+say = "Make Listen to Podcast C every Sunday instead"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Podcast C"}
+set = {weekdays = "7"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Listen to Podcast C"}
+set = {weekdays = "7"}
+
+
+[[scenario]]
+id = "follow-the-latest-episode"
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Show B", kind = "simple", title = "Watch Show B", link = "https://www.youtube.com/playlist?list=PLfakeplaylist01", link_kind = "youtube"}
+[[scenario.turn]]
+say = "Follow the latest episode of Show B"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Show B"}
+set = {follow = "latest"}
+[[scenario.turn]]
+say = "Stop following Show B"
+[[scenario.turn.changed]]
+table = "tracks"
+where = {name = "Show B"}
+set = {follow = "@null"}
+
+
+[[scenario]]
+id = "a-spotify-link-is-refused"
+channels = ["text"]
+[[scenario.seed]]
+table = "tracks"
+row = {name = "Show C", kind = "simple", title = "Show C"}
+[[scenario.turn]]
+say = "Link Show C to https://open.spotify.com/show/fake"
+[scenario.turn.reply]
+match = ['nothing was changed', 'youtube']
+
+
+[[scenario]]
+id = "what-cycle-am-i-on"
+[[scenario.seed]]
+table = "bible_order"
+row = {cycle = 1, position = 1, book = "Ruth"}
+[[scenario.seed]]
+table = "tracks"
+row = {name = "bible", kind = "bible", title = "Bible", state = '{"chapter": 2, "cycle": 1, "overview_book": null, "position": 1}'}
+[[scenario.turn]]
+say = "What cycle am I on"
+[scenario.turn.reply]
+any = ['cycle (1|one)', 'first cycle']
+[scenario.turn.tools]
+read_only = true
+
+
+# ── Books ──
+
+[[scenario]]
+id = "im-on-chapter-4"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1, toc_asked = 1}
+[[scenario.turn]]
+say = "I'm on chapter 4"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {current_chapter = 4}
+
+
+[[scenario]]
+id = "what-chapter-am-i-on"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 3}
+[[scenario.turn]]
+say = "What chapter am I on"
+[scenario.turn.reply]
+any = ['chapter (3|three)']
+[scenario.turn.tools]
+read_only = true
+
+
+[[scenario]]
+id = "passive-book-chapter-and-finish"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book C", role = "passive", status = "reading", current_chapter = 1}
+[[scenario.turn]]
+say = "I read chapter 3 of Book C"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book C"}
+set = {current_chapter = 4}
+[[scenario.turn]]
+say = "I finished Book C"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book C"}
+set = {status = "finished", finished_on = "@today"}
+
+
+[[scenario]]
+id = "table-of-contents-in-two-messages"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1, toc_asked = 1}
+[[scenario.turn]]
+say = "Chapter 1 page 1, chapter 2 page 19"
+[[scenario.turn.added]]
+table = "book_chapters"
+where = {chapter = 1, start_page = 1, pages = 18}
+[[scenario.turn.added]]
+table = "book_chapters"
+where = {chapter = 2, start_page = 19}
+[[scenario.turn]]
+say = "The last page is 40"
+[[scenario.turn.changed]]
+table = "book_chapters"
+where = {chapter = 2}
+set = {pages = 22}
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {chapter_count = 2}
+
+
+[[scenario]]
+id = "non-increasing-start-pages-are-refused"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1, toc_asked = 1}
+[[scenario.turn]]
+say = "Chapter 1 page 10, chapter 2 page 4"
+[scenario.turn.reply]
+match = ['nothing was changed', 'chapter 2']
+
+
+[[scenario]]
+id = "check-off-asks-the-chapter-length"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1, toc_asked = 1}
+[[scenario.seed]]
+table = "tracks"
+row = {name = "main book", kind = "book", title = "Main book"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Read Book A chapter 1", recurrence = "daily", track_id = "@id:tracks:name=main book", track_role = "main"}
+[[scenario.turn]]
+say = "Mark Read Book A chapter 1 done"
+[scenario.turn.reply]
+match = ['how many pages was chapter 1']
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn.added]]
+table = "track_log"
+where = {item = 1}
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {current_chapter = 2}
+[[scenario.turn]]
+say = "Nine"
+[[scenario.turn.added]]
+table = "book_chapters"
+where = {chapter = 1, pages = 9}
+
+
+[[scenario]]
+id = "i-read-both"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1, toc_asked = 1}
+[[scenario.seed]]
+table = "tracks"
+row = {name = "main book", kind = "book", title = "Main book"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Read Book A chapter 1", recurrence = "daily", track_id = "@id:tracks:name=main book", track_role = "main"}
+[[scenario.turn]]
+say = "Mark Read Book A chapter 1 done"
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+[[scenario.turn.added]]
+table = "track_log"
+where = {item = 1}
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {current_chapter = 2}
+[[scenario.turn]]
+say = "I read the next one too"
+[[scenario.turn.added]]
+table = "track_log"
+where = {item = 2}
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {current_chapter = 3}
+
+
+[[scenario]]
+id = "put-a-book-next"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book B", role = "main", status = "queued", position = 1}
+[[scenario.seed]]
+table = "books"
+row = {title = "Book D", role = "main", status = "queued", position = 2}
+[[scenario.turn]]
+say = "Put Book D next"
+[scenario.turn.reply]
+match = ['book d, book b']
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book D"}
+set = {position = 1}
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book B"}
+set = {position = 2}
+
+
+[[scenario]]
+id = "add-to-my-reading-list-is-not-a-task"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1}
+[[scenario.turn]]
+say = "Add Book E to my reading list"
+[[scenario.turn.added]]
+table = "books"
+where = {title = "Book E", status = "queued"}
+
+
+[[scenario]]
+id = "add-to-books-ive-read-then-skimmed"
+[[scenario.turn]]
+say = "Add Book F to books I've read"
+[[scenario.turn.added]]
+table = "books"
+where = {title = "Book F", status = "finished", finished_on = "@null"}
+[[scenario.turn]]
+say = "Mark Book F as skimmed"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book F"}
+set = {skimmed = 1}
+
+
+[[scenario]]
+id = "what-books-have-i-read"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book F", role = "main", status = "finished", finished_on = "2026-10-01"}
+[[scenario.turn]]
+say = "What books have I read"
+[scenario.turn.reply]
+match = ['book f']
+[scenario.turn.tools]
+read_only = true
+
+
+[[scenario]]
+id = "book-is-in-kindle"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1}
+[[scenario.turn]]
+say = "Book A is in Kindle"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {app = "kindle"}
+
+
+[[scenario]]
+id = "i-have-the-physical-copy"
+[[scenario.seed]]
+table = "books"
+row = {title = "Book A", role = "main", status = "reading", current_chapter = 1}
+[[scenario.turn]]
+say = "I have the physical copy of Book A"
+[[scenario.turn.changed]]
+table = "books"
+where = {title = "Book A"}
+set = {app = "physical"}
+
+
+# ── Categories ──
+
+[[scenario]]
+id = "add-rename-and-weight-a-category"
+[[scenario.turn]]
+say = "Add a category History"
+[[scenario.turn.added]]
+table = "book_categories"
+where = {name = "History", weight = 1.0}
+[[scenario.turn]]
+say = "Rename category History to World history"
+[[scenario.turn.changed]]
+table = "book_categories"
+where = {name = "World history"}
+set = {name = "World history"}
+[[scenario.turn]]
+say = "Weight World history double"
+[[scenario.turn.changed]]
+table = "book_categories"
+where = {name = "World history"}
+set = {weight = 2.0}
+
+
+[[scenario]]
+id = "an-out-of-range-weight-is-refused"
+[[scenario.seed]]
+table = "book_categories"
+row = {name = "History", position = 1}
+[[scenario.turn]]
+say = "Set History weight to 9"
+[scenario.turn.reply]
+match = ['nothing was changed']
+
+
+[[scenario]]
+id = "add-to-my-on-deck-list"
+[[scenario.seed]]
+table = "book_categories"
+row = {name = "History", position = 1}
+[[scenario.turn]]
+say = "Add Book G to my on deck list in History"
+[[scenario.turn.added]]
+table = "books"
+where = {title = "Book G", status = "on_deck"}
+
+
+# ── Recommendations (a real model pick; titles vary, so only the shape is checked) ──
+
+[[scenario]]
+id = "recommend-a-book-writes-nothing-until-yes"
+[[scenario.seed]]
+table = "book_categories"
+row = {name = "History", position = 1}
+[[scenario.turn]]
+say = "Recommend a book"
+[scenario.turn.reply]
+match = ['want me to add it']
+any = ['check libby for a free loan', 'likely public domain', "couldn't find a new pick"]
+[[scenario.turn]]
+say = "Yes"
+[[scenario.turn.added]]
+table = "books"
+where = {status = "reading"}
+optional = true
+
+
+[[scenario]]
+id = "something-from-an-unknown-category-lists-them"
+[[scenario.seed]]
+table = "book_categories"
+row = {name = "History", position = 1}
+[[scenario.turn]]
+say = "Give me something from Poetry instead"
+[scenario.turn.reply]
+match = ['nothing was changed', 'history']
+
+
+[[scenario]]
+id = "an-accepted-podcast-asks-how-often"
+[[scenario.turn]]
+say = "Recommend a podcast"
+[scenario.turn.reply]
+match = ['want me to add it']
+[[scenario.turn]]
+say = "Yes"
+[scenario.turn.reply]
+match = ['nothing was changed', 'how often']

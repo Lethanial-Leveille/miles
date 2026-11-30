@@ -24,7 +24,7 @@ import calendar_tools
 import evallo_filter
 import sessions
 from config import SESSION_BLOCK_EARLIEST, SESSION_BLOCK_LATEST
-from database import (TaskNotStarted, add_attending, add_task, attending_set, backlog_tasks, complete_task,
+from database import (TaskNotDue, TaskNothingToDo, TaskNotStarted, add_attending, add_task, attending_set, backlog_tasks, complete_task,
                       get_task, last_session_summary, move_task, must_do_counts,
                       save_day_plan, session_has_user_message, session_plan,
                       set_session_plan, set_task_calendar_event, set_task_status, task_day,
@@ -187,6 +187,11 @@ def update_task_status(task_id, status, move_to=None, now=None):
             complete_task(task_id, now)
         except TaskNotStarted as exc:
             raise ToolNotice(f"{title} starts {day_words(exc.start_date)}. Nothing was marked done.") from None
+        except TaskNotDue:
+            raise ToolNotice(f"{title} is not due today. Nothing was marked done.") from None
+        except TaskNothingToDo:
+            # A track with nothing to complete (an emptied book queue), as the voice tool says it (N4).
+            raise ToolNotice(f"There is nothing to complete for {title} right now. Nothing was marked done.") from None
         return f"Marked {title} done for today."
 
     if status == "done":
@@ -588,8 +593,14 @@ def push_to_backlog(task_id=None, title=None, now=None):
         if task["status"] != "pending" or task["recurrence"] is not None:
             raise ToolNotice(f"{task['text']} cannot go to the backlog; it is "
                              f"{'a daily task' if task['recurrence'] else task['status']}.")
+        import tasks_view
+        try:
+            block = tasks_view.capture_block(task)
+        except tasks_view.BlockUnread:
+            raise ToolNotice(f"I couldn't read the calendar block of {task['text']}, so it stays where it "
+                             f"was. Nothing was changed.") from None
         _remove_block_of(task, now)
-        unschedule_task(task["id"], now)
+        unschedule_task(task["id"], now, block=block)
         name = task["text"]
     else:
         name = item["title"]

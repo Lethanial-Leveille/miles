@@ -3,7 +3,10 @@ import math
 import re
 import sqlite3
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import task_changes
 from config import DAY_STARTS_AT_HOUR, RECALL_MIN_DF, RRF_K, db_path
 
 # Taken from config.db_path() at import; the db test fixture repoints it (and
@@ -1282,6 +1285,177 @@ def _migration_051_timing_stage_columns(conn):
             raise sqlite3.OperationalError(f"Incompatible timing_log.{column} column")
 
 
+def _migration_052_task_weekdays_and_changes(conn):
+    """Weekly and chosen day repeats, the change log behind undo, and the
+    stored answers behind the Idempotency-Key header. Additive: no existing row
+    changes, and old code ignores the new column and tables.
+
+    weekdays is a comma list of ISO weekdays (7 is Sunday). Null means every
+    day. It only means something with recurrence 'daily', so the existing CHECK
+    stays and the table is not rebuilt: a weekly task is recurrence 'daily'
+    with weekdays '7'.
+
+    task_changes holds one row per user visible write; records is a JSON list
+    of every row it touched with its before and after image (see
+    task_changes.py). request_keys holds a successful REST write's status and
+    body for 24 hours, so a retry with the same key replays it.
+
+    052 follows 051. SEC5 (its own branch) deploys after this and renumbers
+    its auth_sessions migration to 054, above the 053 here."""
+    columns = {row[1].casefold(): row for row in conn.execute("PRAGMA table_info(tasks)")}
+    existing = columns.get("weekdays")
+    if existing is None:
+        conn.execute("ALTER TABLE tasks ADD COLUMN weekdays TEXT")
+    else:
+        _, _, kind, required, default, primary_key = existing
+        if (kind.upper() != "TEXT" or required or primary_key
+                or (default is not None and str(default).strip().upper() != "NULL")):
+            raise sqlite3.OperationalError("Incompatible tasks.weekdays column")
+    conn.execute("""
+        CREATE TABLE task_changes (
+            id INTEGER PRIMARY KEY,
+            at TEXT NOT NULL,
+            origin TEXT NOT NULL CHECK (origin IN ('voice', 'chat', 'app')),
+            kind TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            undoable INTEGER NOT NULL,
+            records TEXT NOT NULL,
+            undone_at TEXT,
+            status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('pending', 'done', 'failed'))
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE request_keys (
+            key TEXT PRIMARY KEY,
+            route TEXT NOT NULL,
+            body_hash TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            response TEXT NOT NULL,
+            at TEXT NOT NULL
+        )
+    """)
+
+
+def _migration_053_tracks(conn):
+    """Tracks, books and read history (piece B of the task editing contract,
+    docs/work/tasks-editing-reading-contract.md, with the owner amendments of
+    Nov 29 2026). Additive: no existing row changes, and old code ignores the
+    new tables and the two task columns.
+
+    A track is a stored routine with a computed title (Proverbs, the Bible
+    rotation, the main book, a weekly show, a simple slot, the passive book).
+    Each track with a task owns one recurring task (track_role 'main'); the
+    Bible track also owns its overview task ('overview'). The track row owns
+    the title, schedule and current item; tasks.text of a track task is only
+    the last title shown, kept for old code.
+
+    books holds the queue, the reading book, the passive book, the read list
+    and the on deck candidates, each with an optional category. track_log has
+    one row per completed assignment, so a done day shows what was done and
+    reopen can be reversed exactly. label_kind says what label held when it
+    was written: 'video' for a followed playlist's video id, null for a title,
+    so a done day never depends on the track's current settings. seed_runs makes the seed script run once
+    and holds the ids its rollback pause archived."""
+    for column in ("track_id INTEGER", "track_role TEXT"):
+        name = column.split()[0]
+        if name not in {row[1].casefold() for row in conn.execute("PRAGMA table_info(tasks)")}:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {column}")
+    conn.execute("""
+        CREATE TABLE tracks (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('proverbs', 'bible', 'book', 'series', 'simple', 'passive')),
+            title TEXT NOT NULL,
+            item_label TEXT,
+            season INTEGER,
+            item INTEGER,
+            weekdays TEXT,
+            state TEXT,
+            created_at TEXT NOT NULL,
+            archived_at TEXT,
+            link TEXT,
+            link_kind TEXT CHECK (link_kind IS NULL OR link_kind IN ('youtube', 'apple_podcasts')),
+            follow TEXT CHECK (follow IS NULL OR follow = 'latest')
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX tracks_active_name ON tracks (kind, lower(name)) "
+                 "WHERE archived_at IS NULL")
+    conn.execute("""
+        CREATE TABLE book_categories (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            weight REAL NOT NULL DEFAULT 1 CHECK (weight >= 0.25 AND weight <= 4),
+            archived_at TEXT
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX book_categories_active_name ON book_categories (lower(name)) "
+                 "WHERE archived_at IS NULL")
+    conn.execute("""
+        CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            author TEXT,
+            role TEXT NOT NULL CHECK (role IN ('main', 'passive')),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'reading', 'finished', 'dropped', 'on_deck')),
+            position INTEGER,
+            current_chapter INTEGER,
+            chapter_count INTEGER,
+            skimmed INTEGER NOT NULL DEFAULT 0,
+            started_on TEXT,
+            finished_on TEXT,
+            toc_asked INTEGER NOT NULL DEFAULT 0,
+            category_id INTEGER,
+            app TEXT CHECK (app IS NULL OR app IN ('books', 'kindle', 'libby', 'physical'))
+        )
+    """)
+    # At most one main book is being read at a time.
+    conn.execute("CREATE UNIQUE INDEX books_one_main_reading ON books (role) "
+                 "WHERE role = 'main' AND status = 'reading'")
+    conn.execute("""
+        CREATE TABLE book_chapters (
+            book_id INTEGER NOT NULL,
+            chapter INTEGER NOT NULL,
+            start_page INTEGER,
+            pages INTEGER,
+            PRIMARY KEY (book_id, chapter)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE bible_order (
+            cycle INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            book TEXT NOT NULL,
+            PRIMARY KEY (cycle, position)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE track_log (
+            id INTEGER PRIMARY KEY,
+            day TEXT NOT NULL,
+            track_id INTEGER NOT NULL,
+            role TEXT NOT NULL DEFAULT 'main',
+            book_id INTEGER,
+            label TEXT NOT NULL,
+            label_kind TEXT CHECK (label_kind IS NULL OR label_kind = 'video'),
+            season INTEGER,
+            item INTEGER,
+            task_id INTEGER,
+            at TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX track_log_once ON track_log (track_id, role, day, item)")
+    conn.execute("CREATE INDEX track_log_by_track ON track_log (track_id, day)")
+    conn.execute("""
+        CREATE TABLE seed_runs (
+            name TEXT PRIMARY KEY,
+            at TEXT NOT NULL,
+            report TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX tasks_by_track ON tasks (track_id) WHERE track_id IS NOT NULL")
+
+
 # The reply text of a finished request is kept a day, so a lost response can be
 # replayed, then erased. The row stays a week as proof the id was used, then goes.
 RECEIPT_REPLY_HOURS = 24
@@ -1350,6 +1524,40 @@ def expire_chat_requests(now=None):
     return erased, failed, deleted
 
 
+# ── Idempotency keys (052) ──
+# A successful REST write's answer, kept a day under the client's key, so a
+# retry of the same request replays it instead of acting twice.
+REQUEST_KEY_HOURS = 24
+
+
+def stored_request(key, now=None):
+    """(route, body hash, status, response text) for a key younger than a day, or None."""
+    now = now or task_clock()
+    cutoff = (now - timedelta(hours=REQUEST_KEY_HOURS)).isoformat()
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        return conn.execute("SELECT route, body_hash, status, response FROM request_keys "
+                            "WHERE key = ? AND at >= ?", (key, cutoff)).fetchone()
+
+
+def store_request(key, route, body_hash, status, response, now=None):
+    """Keep a successful answer. A key past its day is replaced; a live one is
+    kept as it is (two racing requests store the first answer)."""
+    now = now or task_clock()
+    cutoff = (now - timedelta(hours=REQUEST_KEY_HOURS)).isoformat()
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        conn.execute("DELETE FROM request_keys WHERE key = ? AND at < ?", (key, cutoff))
+        conn.execute("INSERT OR IGNORE INTO request_keys (key, route, body_hash, status, response, at) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", (key, route, body_hash, status, response, now.isoformat()))
+
+
+def expire_request_keys(now=None):
+    """Delete keys older than a day. Returns how many went."""
+    now = now or task_clock()
+    cutoff = (now - timedelta(hours=REQUEST_KEY_HOURS)).isoformat()
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        return conn.execute("DELETE FROM request_keys WHERE at < ?", (cutoff,)).rowcount
+
+
 def skip_task_day(task_id, day):
     """Record that a daily task is skipped on `day`. True when newly skipped."""
     with closing(sqlite3.connect(DB_PATH)) as conn, conn:
@@ -1358,11 +1566,12 @@ def skip_task_day(task_id, day):
             (task_id, day)).rowcount > 0
 
 
-def skip_task_if_due(task_id, day):
+def skip_task_if_due(task_id, day, log=None):
     """Skip a daily task for `day` if it is due then, in one writer transaction.
 
-    Returns "ok", "inactive", "not_daily", "not_started", "done" (completed that
-    day) or "already" (skipped before). Only "ok" writes."""
+    Returns "ok", "inactive", "not_daily", "not_started", "not_today" (its
+    weekdays leave that day out), "done" (completed that day) or "already"
+    (skipped before). Only "ok" writes, and its change row commits with it."""
     with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         with conn:
@@ -1374,12 +1583,21 @@ def skip_task_if_due(task_id, day):
                 return "not_daily"
             if task["start_date"] and task["start_date"] > day:
                 return "not_started"
+            if not scheduled_on(task, day):
+                return "not_today"
             if conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
                             (task_id, day)).fetchone():
                 return "done"
+            change = task_changes.Change(conn, "task_skip", f"skipping {task['text']} today")
+            change.track("task_skips", {"task_id": task_id, "date": day})
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO task_skips (task_id, date) VALUES (?, ?)", (task_id, day))
-            return "ok" if cursor.rowcount else "already"
+            if not cursor.rowcount:
+                return "already"
+            change_id = change.commit(task_clock())
+            if log is not None:
+                log["change_id"] = change_id
+            return "ok"
 
 
 def task_skipped_on(task_id, day):
@@ -1440,6 +1658,9 @@ MIGRATIONS = [
     (49, _migration_049_receipt_expiry_columns),
     (50, _migration_050_history_channel),
     (51, _migration_051_timing_stage_columns),
+    # SEC5 (infra/sec5-tokens) deploys after these and takes 54.
+    (52, _migration_052_task_weekdays_and_changes),
+    (53, _migration_053_tracks),
 ]
 
 # Migrations from this one on run inside one transaction with their version update.
@@ -2773,27 +2994,94 @@ def active_reminder_count(kind=None):
 # Every function takes now=None so a test can say exactly what time it is.
 # Production passes nothing and gets the real clock.
 
+# The task day is New York's, whatever zone the process runs in. The Pi is set
+# to America/New_York, so production is unchanged; a process in UTC (a test, a
+# cloud run) still gets the day he lives in.
+TASK_ZONE = ZoneInfo("America/New_York")
+
+
+def _utc_now():
+    """The one real clock read for the task day; a test replaces it."""
+    return datetime.now(timezone.utc)
+
+
+def task_clock():
+    """Now on the New York wall clock, as a naive datetime like the rest of the
+    file. Every task write that needs "now" reads this, never datetime.now()."""
+    return _utc_now().astimezone(TASK_ZONE).replace(tzinfo=None)
+
+
 def task_day(now=None):
     """The date a moment counts toward, with days starting at DAY_STARTS_AT_HOUR.
 
     Moving the clock back that many hours and then taking the date does it in
     one step. With the boundary at 4: 1am on the 13th becomes 9pm on the 12th,
     so it counts for the 12th; 4am on the 13th becomes midnight on the 13th,
-    the first moment of the new day."""
-    now = now or datetime.now()
+    the first moment of the new day.
+
+    With no moment the New York clock is used. A naive moment is taken as New
+    York wall time, as every caller passes; an aware one is converted first."""
+    if now is None:
+        now = task_clock()
+    elif now.tzinfo is not None:
+        now = now.astimezone(TASK_ZONE).replace(tzinfo=None)
     return (now - timedelta(hours=DAY_STARTS_AT_HOUR)).date().isoformat()
 
 
+def weekdays_text(weekdays):
+    """The stored form of a weekday choice: None for every day, else the sorted
+    comma list of distinct ISO weekdays ("4,7"). Raises ValueError otherwise."""
+    if weekdays is None:
+        return None
+    days = list(weekdays)
+    if (not days or len(set(days)) != len(days)
+            or any(type(day) is not int or not 1 <= day <= 7 for day in days)):
+        raise ValueError("weekdays must be distinct days from 1 to 7")
+    if len(days) == 7:
+        return None
+    return ",".join(str(day) for day in sorted(days))
+
+
+def weekdays_list(text):
+    """The stored comma list as a sorted list of ints, or None for every day."""
+    if not text:
+        return None
+    return sorted(int(part) for part in text.split(","))
+
+
+def _iso_weekday(day):
+    return date.fromisoformat(day).isoweekday()
+
+
+# A recurring task with weekdays is on a day only when the day's ISO weekday is
+# in its list. Used inside the task queries with the day's weekday bound as :iso.
+_ON_WEEKDAY = "(weekdays IS NULL OR instr(',' || weekdays || ',', ',' || :iso || ',') > 0)"
+
+
+def scheduled_on(task, day):
+    """Whether a recurring task (a dict) is due on `day` by its weekdays."""
+    days = weekdays_list(task["weekdays"] if "weekdays" in task.keys() else None)
+    return days is None or _iso_weekday(day) in days
+
+
 def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None, minutes=None,
-             short_title=None, *, start_date=None, conn=None):
-    """Save a task and return its id. With conn the insert joins the caller's
-    open transaction and is neither committed nor closed here. recurrence is None for a one time task or
-    'daily'; the table's CHECK refuses anything else.
+             short_title=None, *, start_date=None, weekdays=None, log=None, conn=None):
+    """Save a task and return its id. With conn the insert and its change row
+    join the caller's open transaction and are neither committed nor closed
+    here. recurrence is None for a one time task or 'daily'; the table's CHECK
+    refuses anything else. weekdays (a list of ISO weekdays) makes a recurring
+    task repeat on those days only.
 
     A one time task with no scheduled_for is in the backlog (not on today's
     list). Voice adds pass today's day, so "add call the bank" still lands on
-    today; capture passes nothing, so a capture waits in the backlog."""
-    now = now or datetime.now()
+    today; capture passes nothing, so a capture waits in the backlog.
+
+    The insert and its change row commit together. log, a dict, receives the
+    change id under "change_id"."""
+    now = now or task_clock()
+    if weekdays is not None and recurrence != "daily":
+        raise ValueError("weekdays are only for a repeating task")
+    weekdays = weekdays_text(weekdays)
     if start_date is not None:
         if recurrence != "daily":
             raise ValueError("start_date is only for daily tasks")
@@ -2812,22 +3100,36 @@ def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None,
         if offset == 0:
             start_date = None
     insert = ("INSERT INTO tasks (text, recurrence, created_at, scheduled_for, due_date, minutes, "
-              "short_title, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+              "short_title, start_date, weekdays) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     values = (text, recurrence, now.isoformat(), scheduled_for, due_date, minutes, short_title,
-              start_date)
+              start_date, weekdays)
+
+    def write(conn):
+        task_id = conn.execute(insert, values).lastrowid
+        change = task_changes.Change(conn, "task_add", f"adding {text}")
+        change.inserted("tasks", {"id": task_id})
+        return task_id, change.commit(task_clock())
+
     if conn is not None:
-        return conn.execute(insert, values).lastrowid
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cursor = conn.execute(insert, values)
-        conn.commit()
-        return cursor.lastrowid
-    finally:
-        conn.close()
+        task_id, change_id = write(conn)
+    else:
+        with closing(sqlite3.connect(DB_PATH)) as own, own:
+            task_id, change_id = write(own)
+    if log is not None:
+        log["change_id"] = change_id
+    return task_id
 
 
 class TaskSkipped(ValueError):
     """A daily task cannot be marked done on a day it was skipped."""
+
+
+class TaskNotDue(ValueError):
+    """A recurring task cannot be marked done on a day its weekdays leave out."""
+
+
+class TaskNothingToDo(ValueError):
+    """A track task has no assignment right now, so there is nothing to complete."""
 
 
 class TaskNotStarted(ValueError):
@@ -2836,19 +3138,23 @@ class TaskNotStarted(ValueError):
         self.start_date = start_date
 
 
-def complete_task(task_id, now=None, day=None):
+def complete_task(task_id, now=None, day=None, log=None):
     """Mark an eligible task done. An inactive task returns False.
 
     `day` is the task day the caller validated. Voice passes it so a completion
     spoken before the 4am rollover and written after it still lands on the day
     he spoke about, never on whatever day the clock shows at write time."""
-    captured = now or datetime.now()
+    captured = now or task_clock()
     result, task = apply_task_completion(
-        task_id, complete=True, now=captured, today=day or task_day(captured), expected_day=None)
+        task_id, complete=True, now=captured, today=day or task_day(captured), expected_day=None, log=log)
     if result == "not_started":
         raise TaskNotStarted(task["start_date"])
     if result == "skipped":
         raise TaskSkipped("The daily task was skipped today")
+    if result == "not_today":
+        raise TaskNotDue("The task is not due today")
+    if result == "assignment_changed":
+        raise TaskNothingToDo("The track has nothing to complete right now")
     return result == "ok"
 
 
@@ -2881,38 +3187,85 @@ def tasks_today(now=None):
     today = task_day(now)
     conn = sqlite3.connect(DB_PATH)
     try:
-        return conn.execute("""
-            SELECT t.id, t.text, t.recurrence FROM tasks t
+        # A task with weekdays is on today's list only on those days (052).
+        rows = conn.execute(f"""
+            SELECT t.id, t.text, t.recurrence, t.track_id, t.track_role FROM tasks t
             WHERE t.archived_at IS NULL
-              AND ((t.recurrence IS NOT NULL AND (t.start_date IS NULL OR t.start_date <= ?))
+              AND ((t.recurrence IS NOT NULL AND (t.start_date IS NULL OR t.start_date <= :today)
+                    AND {_ON_WEEKDAY.replace('weekdays', 't.weekdays')})
                    OR (t.recurrence IS NULL AND t.status = 'pending'
-                       AND t.scheduled_for IS NOT NULL AND t.scheduled_for <= ?))
+                       AND t.scheduled_for IS NOT NULL AND t.scheduled_for <= :today))
               AND NOT EXISTS (
                   SELECT 1 FROM task_completions c
                   WHERE c.task_id = t.id
-                    AND (t.recurrence IS NULL OR c.date = ?))
+                    AND (t.recurrence IS NULL OR c.date = :today))
               AND NOT EXISTS (
-                  SELECT 1 FROM task_skips s WHERE s.task_id = t.id AND s.date = ?)
+                  SELECT 1 FROM task_skips s WHERE s.task_id = t.id AND s.date = :today)
             ORDER BY t.id
-        """, (today, today, today, today)).fetchall()
+        """, {"today": today, "iso": _iso_weekday(today)}).fetchall()
     finally:
         conn.close()
+    # Track tasks get today's computed title, and one with nothing to show
+    # (no reading book, no pending overview) is left out (migration 053).
+    shaped = _shape_track_rows([{"id": r[0], "text": r[1], "recurrence": r[2], "track_id": r[3],
+                                 "track_role": r[4]} for r in rows], today)
+    return [(task["id"], task["text"], task["recurrence"]) for task in shaped]
 
 
-def archive_task(task_id, now=None):
+def archive_task(task_id, now=None, *, kind="task_archive", summary=None, log=None):
     """Retire a task: it leaves today's list and can gain no new days, and the
     row and its completions stay. False when there is no active task with that
-    id."""
-    now = now or datetime.now()
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cursor = conn.execute(
-            "UPDATE tasks SET archived_at = ? WHERE id = ? AND archived_at IS NULL",
-            (now.isoformat(), task_id))
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
+    id. The archive and its change row commit together."""
+    now = now or task_clock()
+    task = get_task(task_id)
+    if task is None:
+        return False
+    outcome, change_id = edit_task(task_id, kind=kind, summary=summary or f"removing {task['text']}",
+                                   archived_at=now.isoformat(), now=now, touch=False)
+    if log is not None:
+        log["change_id"] = change_id
+    return outcome == "ok"
+
+
+# The columns edit_task may write. Anything else is a programming error.
+_EDITABLE = frozenset({"text", "scheduled_for", "due_date", "weekdays", "archived_at"})
+
+
+def edit_task(task_id, *, kind, summary, now=None, touch=True, **fields):
+    """Change an active task's columns and log the change, in one writer
+    transaction. Returns (outcome, change id): "inactive" with None when there
+    is no active task, else "ok" with the id, or None when every value was
+    already as asked (nothing written). touch sets updated_at too."""
+    unknown = set(fields) - _EDITABLE
+    if unknown or not fields:
+        raise ValueError(f"edit_task cannot write {sorted(unknown) or 'nothing'}")
+    stamp = (now or task_clock()).isoformat()
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            task = _task_row(conn, task_id)
+            if task is None or task["archived_at"] is not None:
+                return "inactive", None
+            if all(task[name] == value for name, value in fields.items()):
+                return "ok", None
+            change = task_changes.Change(conn, kind, summary)
+            change.track("tasks", {"id": task_id})
+            names = sorted(fields)
+            values = [fields[name] for name in names]
+            if "text" in fields and fields["text"] != task["text"]:
+                # A rename clears the block name derived from the old title
+                # (owner, Nov 29 2026). It is here, in the one writer, so voice,
+                # PATCH and undo agree; undo restores the whole row, short title
+                # included.
+                names.append("short_title")
+                values.append(None)
+            if touch:
+                names.append("updated_at")
+                values.append(stamp)
+            conn.execute(f"UPDATE tasks SET {', '.join(f'{n} = ?' for n in names)} WHERE id = ?",
+                         values + [task_id])
+            return "ok", change.commit(task_clock())
 
 
 def _exact_first(rows, words):
@@ -2945,6 +3298,43 @@ def active_tasks_matching(words):
     finally:
         conn.close()
     return _exact_first(rows, words)
+
+
+def task_candidates(day):
+    """Every active task a spoken name may mean, as dicts, for the matcher:
+    repeating tasks and pending one time tasks, with done_today and
+    skipped_today for `day`. Settled one time tasks are left out, as in
+    active_tasks_matching."""
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(f"""
+            SELECT {_TASK_COLUMNS},
+                   EXISTS (SELECT 1 FROM task_completions c
+                           WHERE c.task_id = tasks.id AND c.date = :day) AS done_today,
+                   EXISTS (SELECT 1 FROM task_skips s
+                           WHERE s.task_id = tasks.id AND s.date = :day) AS skipped_today
+            FROM tasks
+            WHERE archived_at IS NULL AND (recurrence IS NOT NULL OR status = 'pending')
+            ORDER BY id
+        """, {"day": day}).fetchall()
+        return _shape_track_rows([dict(row) for row in rows], day)
+
+
+def tasks_settled_on(day):
+    """(id, text, how) for tasks settled on `day`: "done" for a completion that
+    day (one time or repeating), "skipped" for a repeating task skipped that
+    day. Archived tasks are left out."""
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        return conn.execute("""
+            SELECT t.id, t.text, 'done' FROM tasks t
+            WHERE t.archived_at IS NULL AND EXISTS (
+                SELECT 1 FROM task_completions c WHERE c.task_id = t.id AND c.date = :day)
+            UNION ALL
+            SELECT t.id, t.text, 'skipped' FROM tasks t
+            WHERE t.archived_at IS NULL AND t.recurrence IS NOT NULL AND EXISTS (
+                SELECT 1 FROM task_skips s WHERE s.task_id = t.id AND s.date = :day)
+            ORDER BY 1
+        """, {"day": day}).fetchall()
 
 
 # ── Lists ──
@@ -3039,6 +3429,9 @@ def add_list_item(list_id, text, now=None):
         cursor = conn.execute(
             "INSERT INTO list_items (list_id, text, created_at) VALUES (?, ?, ?)",
             (list_id, text, now.isoformat()))
+        # The running tool call's change record commits with the item, or
+        # neither does (task_changes.record_in).
+        task_changes.record_in(conn)
         conn.commit()
         return cursor.lastrowid, True
     finally:
@@ -3128,6 +3521,8 @@ def check_list_item(item_id, now=None):
             "UPDATE list_items SET checked = 1, checked_at = ? "
             "WHERE id = ? AND checked = 0",
             (now.isoformat(), item_id))
+        if cursor.rowcount > 0:
+            task_changes.record_in(conn)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -3312,7 +3707,7 @@ def latest_phone_presence():
 
 _TASK_COLUMNS = ("id, text, recurrence, status, scheduled_for, must_do, notes, source, "
                  "assignment_id, topic_id, calendar_event_id, created_at, updated_at, due_date, "
-                 "minutes, short_title, start_date")
+                 "minutes, short_title, start_date, weekdays, track_id, track_role")
 
 
 def _task_dict(row, done_on=None):
@@ -3339,8 +3734,19 @@ def get_task(task_id):
         return dict(row) if row else None
 
 
-def apply_task_completion(task_id, *, complete, now, today, expected_day):
-    """Apply an API action and read its result under one writer transaction."""
+def apply_task_completion(task_id, *, complete, now, today, expected_day, log=None, assignment=None):
+    """Apply an API action and read its result under one writer transaction.
+    The write and its change row commit together; log, a dict, receives the
+    change id under "change_id" (None when nothing changed, as on a repeat).
+    assignment is the one a row showed; for a track task a fresh completion
+    needs the current assignment to exist and to match it, else
+    "assignment_changed" (checked in this transaction, so nothing slips between)."""
+    feeds = {}
+    if complete:
+        # A followed playlist's feed is read here, outside the writer
+        # transaction; inside it the episode is checked against this snapshot.
+        import tracks
+        feeds = tracks.prefetch_feeds(task_id)
     with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         with conn:
@@ -3360,15 +3766,72 @@ def apply_task_completion(task_id, *, complete, now, today, expected_day):
                 # A skipped day is not due, so it can be neither done nor reopened.
                 return ("skipped" if complete else "not_done"), task
             if complete:
+                if task["recurrence"] is None and task["status"] == "done":
+                    # Already done: a repeat is a no-op, with no new change and no new timestamp.
+                    return "ok", task
+                done_today = conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
+                                          (task_id, today)).fetchone() is not None
+                if task["recurrence"] is not None and not done_today and not scheduled_on(task, today):
+                    return "not_today", task
+                current = None
+                if task["track_id"] is not None:
+                    import tracks
+                    current = tracks.assignment_in(conn, dict(task), today, feeds)
+                    if (assignment is not None and assignment != current) or (not done_today and current is None):
+                        return "assignment_changed", task
+                change = task_changes.Change(conn, "task_complete", f"marking {task['text']} done")
+            else:
+                change = task_changes.Change(conn, "task_reopen", f"reopening {task['text']}")
+            change.track("tasks", {"id": task_id})
+            if complete:
+                change.track("task_completions", {"task_id": task_id, "date": today})
+                fresh = not conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
+                                         (task_id, today)).fetchone()
                 _record_task_completion(conn, task_id, today, now)
+                if fresh and task["track_id"] is not None:
+                    # The track advances inside this same change (migration 053),
+                    # so reopen and undo reverse the completion and the advance together.
+                    import tracks
+                    note = tracks.on_complete(conn, change, dict(task), today, assignment=current, feeds=feeds)
+                    if log is not None and note:
+                        log["track_note"] = note
+            elif task["recurrence"] is not None and task["track_id"] is not None and (
+                    reversed_as := _reverse_track_day(conn, change, task, today)) is not None:
+                if reversed_as == "changed_since":
+                    return "changed_since", task
             elif task["recurrence"] is not None:
+                change.track("task_completions", {"task_id": task_id, "date": today})
                 if not _delete_task_completion(conn, task_id, today):
                     return "not_done", task
             else:
                 if task["status"] != "done":
                     return "not_done", task
+                change.track_where("task_completions", "task_id", task_id)
                 _set_task_status(conn, task_id, "pending", now)
+            change_id = change.commit(task_clock())
+            if log is not None:
+                log["change_id"] = change_id
             return "ok", _task_row(conn, task_id)
+
+
+def _reverse_track_day(conn, change, task, day):
+    """Reopen of a track task: the exact reversal of that day's completion
+    change (tracks.reverse_completion). None when no completion change is
+    held for the day, and the plain reopen runs instead."""
+    if not conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
+                        (task["id"], day)).fetchone():
+        return None
+    import tracks
+    return tracks.reverse_completion(conn, change, dict(task), day)
+
+
+def _shape_track_rows(tasks, day):
+    """Track tasks titled for the day and hidden when they have nothing to
+    show (tracks.shape_rows). A database without migration 053 has none."""
+    if not any(task.get("track_id") for task in tasks):
+        return tasks
+    import tracks
+    return tracks.shape_rows(tasks, day)
 
 
 def tasks_for_day(day, today=None):
@@ -3396,6 +3859,7 @@ def tasks_for_day(day, today=None):
             FROM tasks
             WHERE archived_at IS NULL
               AND (recurrence IS NULL OR start_date IS NULL OR start_date <= :day)
+              AND (recurrence IS NULL OR {_ON_WEEKDAY})
               AND NOT (recurrence IS NOT NULL AND EXISTS (
                        SELECT 1 FROM task_skips s WHERE s.task_id = tasks.id AND s.date = :day))
               AND (recurrence IS NOT NULL
@@ -3409,7 +3873,7 @@ def tasks_for_day(day, today=None):
                             OR (status IN ('skipped', 'moved')
                                 AND date(updated_at, :shift) = :day))))
             ORDER BY id
-        """, {"day": day, "today": today,
+        """, {"day": day, "today": today, "iso": _iso_weekday(day),
               "shift": f"-{DAY_STARTS_AT_HOUR} hours"}).fetchall()
     finally:
         conn.close()
@@ -3418,7 +3882,7 @@ def tasks_for_day(day, today=None):
         task = dict(row)
         done_on = task.pop("done_on")
         tasks.append(_task_dict(task, done_on))
-    return tasks
+    return _shape_track_rows(tasks, day)
 
 
 def upcoming_daily_tasks(today):
@@ -3625,18 +4089,31 @@ def backlog_tasks():
     return [_task_dict(row) for row in rows]
 
 
-def unschedule_task(task_id, now=None):
+def unschedule_task(task_id, now=None, log=None, block=None):
     """Back to the backlog: no day, not a must do, no block remembered. The
-    caller removes the block from Google first. False when there is no active
-    pending one time task with that id."""
+    caller removes the block from Google first, so the change row's task
+    images have no block id. False
+    when there is no active pending one time task with that id.
+
+    block, what the caller captured of the removed calendar block, is kept with
+    the change so an undo can put the block back (task_changes.EXTERNAL_RECORDS)."""
     conn = sqlite3.connect(DB_PATH)
     try:
         with conn:
+            row = conn.execute("SELECT text FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            change = task_changes.Change(conn, "task_backlog",
+                                         f"moving {row[0] if row else 'a task'} to the backlog")
+            change.track("tasks", {"id": task_id})
+            if block:
+                change.note("calendar_block", {"task_id": task_id}, block)
             cursor = conn.execute(
                 "UPDATE tasks SET scheduled_for = NULL, must_do = 0, calendar_event_id = NULL, "
                 "updated_at = ? WHERE id = ? AND recurrence IS NULL AND archived_at IS NULL "
                 "AND status = 'pending'",
                 ((now or datetime.now()).isoformat(), task_id))
+            change_id = change.commit(task_clock()) if cursor.rowcount else None
+        if log is not None:
+            log["change_id"] = change_id
         return cursor.rowcount > 0
     finally:
         conn.close()
