@@ -1708,3 +1708,47 @@ Follow up scenarios (Nov 28 2026, `acceptance/scenarios/followups.toml`): the ha
 Built on `infra/acceptance-harness`: `scripts/accept`, the `acceptance/` package and `acceptance/scenarios/tasks.toml`. Run `scripts/accept --check` to validate scenarios with nothing started, and `scripts/accept --plan` then `--run-plan <hash>` for a run (see Budgets below). It differs from the sketch below in these ways: scenarios are TOML (the Pi has no YAML package), the voice path enters through a route that exists only in the temporary instance (`/_accept/voice_turn`, same `ask_nova` call as the voice loop), every case gets a fresh instance and database copy, and a failed case reruns once (pass on rerun is reported FLAKY), except a false claim, an unexpected write or an outbound call, which is final at once. Claude usage is summed from the API responses and printed in the footer. A failed scenario's last reply is shown only with `--show-replies`. The original sketch follows. First Pi run, Nov 28 2026, and what it changed: the instance now reads the Pi's own model cache offline (`HF_HOME`, `HF_HUB_OFFLINE=1`; `src/embeddings.py` `get_model()` loads `all-MiniLM-L6-v2` on the first memory lookup, and with `HOME` redirected it had tried `huggingface.co`, which failed nearly every case and made the run take 65 minutes). Each case prints one line as it finishes, `--report-file` keeps the report so far (mode 600), a crash inside one case is an ERROR for that case with the exception type and line only, and the first case is a canary: an unexpected outbound call from it, or the same call from two cases, stops the run early (exit 2). The scenario `which` match is now `which` or `what (to|you want)`, and the seeded list is `grocery`, as in the live data. Scenario files (Nov 28 2026): one per feature (`tasks.toml`, `claims.toml`) plus `core.toml`, the small regression set that is also the smoke set. `--scenarios` now only limits which scenario files are read; `--smoke` runs the 3 cases in `acceptance/smoke.txt`, and every run needs an explicit list (see Budgets below). Which set runs when is in [AGENTS.md](../AGENTS.md#real-model-scenario-run-before-and-after-every-deploy). Cost controls (Nov 29 2026): a known limit scenario is skipped unless `--include-known-limits` is given, and then it gets one attempt and is never rerun; `--baseline` (with `--commit` an old baseline commit) runs only the scenarios that are new or changed compared with the scenario files at that commit, and `--check` previews that list; `--max-cost` (replaced by the metering proxy and budgets below) stopped the run once the cost at list prices passed a cap; the report ends with a cost line. **Budgets (Nov 29 2026, `infra/harness-budget`, contract `docs/work/harness-budget-contract.md`):** replaces `--max-cost`, `--env-file` and the "run everything" defaults. Commands now: `scripts/accept --ledger-init` (once), `scripts/accept --ledger`, `scripts/accept --check`, `scripts/accept --plan --contract docs/work/<file>.md --commit <sha> --only <ids>` (or `--cases FILE`; add `--channel voice|both`, `--rerun-failures`, `--include-known-limits`, `--size-ok`, `--baseline` as needed), then `scripts/accept --run-plan <hash>` once the owner approves the hash and estimate, and after a deploy `scripts/accept --plan --smoke --contract <file> --commit <sha>` then `--run-plan`. Every model call goes through `acceptance/meter.py`, a local proxy that holds the key from `~/.config/miles/accept.key` (mode 600, folder 700) and refuses a call whose worst case would pass the phase budget (Small and Medium $0.30, Large $0.50, from the contract's tier) or the $2.00 rolling weekly cap. The ledger is `~/.local/state/miles/accept-ledger.db`, the plans `~/.local/state/miles/plans/`. Defaults: text channel, no reruns, an explicit list of 10 to 12 cases (15 to 18 for Large) that always holds the 3 cases in `acceptance/smoke.txt`. Exit codes: 0 passed, 1 failures, 2 refused, 3 stopped mid-run.
 
 A reusable script, kept in `scripts/`, that does what the standing rule in AGENTS.md asks. It exports the code to a temporary folder on the Pi, copies the live database through SQLite's backup, sets `MILES_DB_PATH` and a redirected `HOME`, and runs a scenario list through `brain.ask_nova` on the text channel and on the voice channel. The voice run stubs the speech output so Claude is called and ElevenLabs is not. Each scenario states its setup rows, the phrases, the expected reply pattern and the expected database change. A generic check fails any reply that claims a change the database does not show. The list starts with the Nov 27 2026 night: daily adds, duplicates, cancel then answer, "the second one", "yeah stretching", "both", the claim cases, "did I add eggs?", the timing refusal, the eggs list. The model is not deterministic, so ambiguous phrases run several times and report a count. It prints counts and pass or fail only, never secrets, and deletes the copy and the temporary folder when it ends.
+
+## After the pause, schedules and coach deploy (Dec 1 2026)
+
+Deployed at 08ee190 (schema 56). Each item goes through the normal plan, contract and review first.
+
+### Lists: "did I add eggs?" sometimes asks which list
+In 2 of 5 harness runs of the `did-i-add-eggs` smoke case the model answered "which list do you
+mean?" instead of reading the lists, with eggs on the only grocery list. No list tool changed in this
+deploy; the suspect is the larger tool set (pause, placement, steps, Hevy). Not a wrong write.
+Options: (1) put a one-line summary of his lists (names and item counts) in each turn's context, so
+the model sees where an item is without deciding to look; (2) a local intent for "did I add X" and
+"is X on my list" that searches every list in code, with no model call. Start with (1), add (2) if
+the phrase stays unreliable. Investigate offline before any paid run.
+
+### Hevy: create a routine
+`hevy_edit` can swap, add, remove and adjust an exercise in an existing routine, but cannot create a
+routine or a custom exercise. A whole plan change (a new block, a Hyrox phase) then needs dozens of
+cards. Add "create routine" and "replace a routine's exercises" as one approval card per routine,
+with the full before and after, plus custom exercise creation (the Hevy API's POST returns a non-JSON
+body; look the new template up by title afterwards).
+
+### Change bed and wake times by chat
+Bed and wake times are read from the Pi's `.env` (`MILES_BEDTIME`, `MILES_WAKE_TIME`) at startup.
+Changing them needs an edit and a restart. Move them to a settings row he can change by saying so,
+read on each use, with `.env` as the fallback.
+
+### Training rhythm (idea, not urgent)
+- Count a Hevy workout as that day's lifting, so a times-a-week lifting item ticks itself.
+- Suggest moving conditioning between 2 and 3 a week from how the weeks actually go, as a card.
+- A skill progression rule (handstand, front lever, planche): move to the next step after N clean
+  sessions, suggested as a coach card.
+
+### Placement: no block right after waking
+Placement picks the earliest free slot, so with an empty morning a workout lands at the wake time.
+Add a short buffer after the wake time, like the wind down before bed. For now items get their own
+window when scheduled.
+
+### Harness follow ups
+- `@today` in the harness (`acceptance/runner.py` seed_value, `acceptance/checks.py`) is the calendar
+  date, but the product's task day starts at 04:00 (`config.DAY_STARTS_AT_HOUR`). Runs before 04:00
+  fail cases that check today's rows. Make `@today` the task day.
+- `a3-pause-it-for-two-days` seeds a task named "Skill A"; the model reads "Is Skill A on my list?"
+  as a question about a skills list. Rename the seed to a plain task name.
+- `--plan --smoke` needs a full run in the phase with every case passing. Say so in the refusal.
