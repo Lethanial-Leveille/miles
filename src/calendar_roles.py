@@ -36,7 +36,9 @@ def role_of(calendar_id, miles_id=None):
     until it is added to CALENDAR_ROLES."""
     if miles_id is not None and calendar_id == miles_id:
         return BLOCKING
-    return CALENDAR_ROLES.get(calendar_id, BLOCKING)
+    role = CALENDAR_ROLES.get(calendar_id, BLOCKING)
+    # "miles" designates his MILES calendar (calendar_tools._miles_calendar_id); it is blocking.
+    return BLOCKING if role == "miles" else role
 
 
 def local_naive(raw):

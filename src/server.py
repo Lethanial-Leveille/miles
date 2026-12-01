@@ -55,6 +55,7 @@ import sessions
 import capture
 import tasks_view
 import task_changes
+import placement
 # Imported for its side effect: registering the nightly_review session type.
 # Without it POST /sessions answers 400 for it and the timer has nothing to
 # open. Kept explicit, with this comment, because an unused looking import is
@@ -724,10 +725,19 @@ def _key_lock(key):
                 _KEY_LOCKS.pop(key, None)
 
 
+def _placed_after(status_code):
+    """After a task or pause write the app made, ask calendar placement
+    (piece B) for a run. It runs in the background and never changes the
+    answer: the write is already committed."""
+    if 200 <= status_code < 300:
+        placement.request("app")
+
+
 def _keyed(idem, run):
     """Run a write under its key. run returns (status, body)."""
     if idem is None:
         status_code, body = run()
+        _placed_after(status_code)
         return JSONResponse(status_code=status_code, content=body)
     key, route, body_hash = idem
     with _key_lock(key):
@@ -741,6 +751,7 @@ def _keyed(idem, run):
         status_code, body = run()
         if 200 <= status_code < 300:
             database.store_request(key, route, body_hash, status_code, json.dumps(body))
+    _placed_after(status_code)
     return JSONResponse(status_code=status_code, content=body)
 
 
@@ -902,6 +913,31 @@ def undo_task_change(change_id: int, user: str = Depends(get_current_user), idem
                 return 200, tasks_view.undo(change_id)
         except task_changes.UndoRefused as exc:
             return exc.status, {"detail": exc.said, "code": exc.code}
+    return _keyed(idem, run)
+
+
+async def _empty_body(request: Request, user: str = Depends(get_current_user)):
+    """No body, or an empty JSON object. Anything else is 422."""
+    raw = await request.body()
+    if raw.strip():
+        try:
+            if json.loads(raw.decode("utf-8")) != {}:
+                raise ValueError("Expected an empty object")
+        except (ValueError, RecursionError):
+            raise HTTPException(status_code=422, detail="Expected an empty body or {}") from None
+    return None
+
+
+@app.post("/pauses/{pause_id}/resume")
+def resume_pause_route(pause_id: int, body=Depends(_empty_body), idem=Depends(_idempotency)):
+    """Ends a pause today. {"task": Task | null, "change_id": N}, or
+    {"approval_id": N} when the item resumes through an approval. 404 for an
+    unknown pause, 409 not_paused."""
+    def run():
+        try:
+            return 200, tasks_view.resume_pause(pause_id)
+        except tasks_view.TaskError as exc:
+            return _task_error(exc)
     return _keyed(idem, run)
 
 
@@ -1114,9 +1150,19 @@ def one_approval(approval_id: int, user: str = Depends(get_current_user)):
 def approve_request(approval_id: int, user: str = Depends(get_current_user)):
     # get_current_user refuses scoped tokens: the Mac can never approve.
     try:
-        return approvals.decide(approval_id, True)
+        row = approvals.decide(approval_id, True)
     except approvals.ApprovalError as exc:
         raise _approval_http(exc)
+    return _apply_if_hevy(row)
+
+
+def _apply_if_hevy(row):
+    """A Hevy card is applied by the Pi right after his tap, and the answer
+    carries the result sentence (piece C). Nothing else runs here."""
+    if row["kind"] != approvals.HEVY_KIND or row["status"] != approvals.APPROVED:
+        return row
+    import hevy_cards
+    return hevy_cards.run_approved(row["id"])
 
 
 @app.post("/approvals/{approval_id}/skip")
@@ -1131,9 +1177,10 @@ def skip_request(approval_id: int, user: str = Depends(get_current_user)):
 def choose_request(approval_id: int, body: ApprovalChoice, user: str = Depends(get_current_user)):
     # Full login only (get_current_user): the agent token is refused.
     try:
-        return approvals.choose(approval_id, body.choice)
+        row = approvals.choose(approval_id, body.choice)
     except approvals.ApprovalError as exc:
         raise _approval_http(exc)
+    return _apply_if_hevy(row)
 
 
 @app.post("/agent/approvals", status_code=201)

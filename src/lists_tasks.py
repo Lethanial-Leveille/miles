@@ -15,13 +15,17 @@ it rather than "Done.", and is logged as a notice rather than an error.
 
 from datetime import date, datetime, timedelta
 
+import looser
+import schedules
 import task_changes
 import task_matching
 import task_scheduling
 from database import (
+    TaskMetric,
     TaskNotStarted,
     TaskNotDue,
     TaskNothingToDo,
+    TaskPaused,
     TaskSkipped,
     active_tasks_matching,
     edit_task,
@@ -40,6 +44,7 @@ from database import (
     skip_task_if_due,
     task_clock,
     list_items,
+    task_completed_on,
     task_day,
     tasks_today,
     unchecked_items_matching,
@@ -170,6 +175,8 @@ _LIST_NAME = {
 def list_add_tool(item, list_name):
     name = stored_list_name(list_name)
     item = written_form(item)
+    # The next turn's "also add eggs" goes to this list (looser.py).
+    looser.note_list(name)
     _, added = add_list_item(get_or_create_list(name), item)
     if not added:
         raise ToolNotice(f"{item} is already on the {name} list, so nothing "
@@ -239,6 +246,7 @@ def list_check_tool(item, list_name=None):
 )
 def list_show_tool(list_name):
     name = stored_list_name(list_name)
+    looser.note_list(name)
     list_id = find_list(name)
     if list_id is None:
         return f"There is no {name} list."
@@ -278,6 +286,11 @@ _TASK_WORDS = {"type": "string",
                          "description": "ISO weekdays (1 Monday to 7 Sunday) a repeating task runs on, "
                                         "only when he named days, like 'every Sunday' [7]; with "
                                         "recurrence daily. Omit for every day."},
+            "schedule": {"type": "object",
+                         "description": "A stored schedule, only when he said 'every N days' or 'N times a "
+                                        "week': {\"kind\":\"every_n_days\",\"n\":3,\"anchor\":\"YYYY-MM-DD\"} "
+                                        "or {\"kind\":\"per_week\",\"n\":2,\"days\":[1,3,5]}; with recurrence "
+                                        "daily. Omit otherwise."},
         },
         "required": ["task"],
     },
@@ -285,8 +298,17 @@ _TASK_WORDS = {"type": "string",
     returns_to_model=False,
     min_tier="hokage",
 )
-def task_add_tool(task, recurrence=None, start_date=None, weekdays=None):
+def task_add_tool(task, recurrence=None, start_date=None, weekdays=None, schedule=None):
     task = written_form(task)
+    if schedule is not None:
+        if recurrence != "daily":
+            raise SpokenNotice("A schedule needs a repeating task. Nothing was changed.")
+        try:
+            clean = schedules.validate(schedule)
+        except schedules.ScheduleError as exc:
+            raise SpokenNotice(f"{exc} Nothing was changed.") from None
+        add_task(task, "daily", now=task_clock(), schedule=clean)
+        return f"Added the repeating task: {task}, {schedules.spoken(clean)}."
     if weekdays is not None:
         try:
             days = weekdays_list(weekdays_text(weekdays))
@@ -339,6 +361,51 @@ class SpokenNotice(TaskEligibilityNotice):
     turn (the executor replaces other notices with a generic line)."""
 
 
+def _conn():
+    import sqlite3
+    import database
+    conn = sqlite3.connect(database.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _through_alt_group(row, task_id, text, day):
+    """A day of the weekly layout can hold alternatives (an alt_group): "I
+    played Game G" counts toward the group's times a week item, once. Returns
+    (row, id, text, spoken) where spoken is a sentence to say instead of
+    writing (already counted), else None. An item with no alt group is not
+    affected."""
+    from contextlib import closing
+    with closing(_conn()) as conn:
+        member = schedules.per_week_item_for_group(conn, task_id)
+        if row is not None and schedules.of(row)["kind"] == "per_week" and not member:
+            if task_completed_on(task_id, day):
+                return row, task_id, text, "Already counted today."
+            return row, task_id, text, None
+        if member is None:
+            return row, task_id, text, None
+        if schedules.week_met(conn, member, day):
+            return row, task_id, text, "Already counted this week."
+        if task_completed_on(member["id"], day):
+            return row, task_id, text, "Already counted today."
+    if member["id"] == task_id:
+        return row, task_id, text, None
+    return get_task(member["id"]), member["id"], member["text"], None
+
+
+def _week_sentence(task_id, day):
+    """"That's one of two this week." after completing a times a week item."""
+    from contextlib import closing
+    row = get_task(task_id)
+    if row is None or row["recurrence"] is None or schedules.of(row)["kind"] != "per_week":
+        return None
+    with closing(_conn()) as conn:
+        count = schedules.presence(conn, row, day, day).week_count
+    if not count:
+        return None
+    return f"That's {schedules._words(count['done'])} of {schedules._words(count['of'])} this week."
+
+
 @tool(
     name="task_complete",
     description=(
@@ -358,6 +425,9 @@ def task_complete_tool(task):
     task_id, text, _ = _the_task(task)
     day = _write_day()
     row = get_task(task_id)
+    row, task_id, text, counted = _through_alt_group(row, task_id, text, day)
+    if counted:
+        return counted
     if row is not None and row.get("track_id"):
         # A track task is named by today's computed title (migration 053).
         import tracks
@@ -368,6 +438,10 @@ def task_complete_tool(task):
                 else complete_task(task_id, day=day))
         if not done:
             raise ToolNotice("That task is no longer active. Nothing was changed.")
+    except TaskPaused:
+        raise TaskEligibilityNotice(f"{text} is paused. Nothing was marked done.") from None
+    except TaskMetric:
+        raise SpokenNotice("Nothing was changed. This one checks itself from your Oura ring.") from None
     except TaskNotStarted as exc:
         raise TaskEligibilityNotice(f"{text} starts {exc.start_date}. Nothing was marked done.") from None
     except TaskSkipped:
@@ -379,7 +453,9 @@ def task_complete_tool(task):
     # A track's advance can add a sentence: a new cycle, a finished book, or a
     # question about a chapter's length or the table of contents.
     note = log.get("track_note")
-    return f"Marked done: {text}. {note}" if note else f"Marked done: {text}."
+    said = f"Marked done: {text}. {note}" if note else f"Marked done: {text}."
+    week = _week_sentence(task_id, day)
+    return f"{said} {week}" if week else said
 
 
 @tool(
@@ -434,6 +510,7 @@ def task_skip_today_tool(task):
     reasons = {
         "inactive": "That task is no longer active.",
         "not_daily": f"{text} is a one time task, so there is no day to skip.",
+        "paused": f"{text} is paused.",
         "not_started": f"{text} has not started yet, so it is not due today.",
         "not_today": f"{text} isn't on today's list, so there is nothing to skip.",
         "done": f"{text} is already done today.",
@@ -454,24 +531,63 @@ def task_skip_today_tool(task):
     returns_to_model=True,
     min_tier="hokage",
 )
-def tasks_today_tool():
+def tasks_today_tool(voice=False):
+    """voice is only ever passed by the brain's code read on the voice channel
+    (A3): the short list. The text channel and the Tasks tab keep the full one."""
+    import metrics
     import tracks
+    metrics.refresh()
     tracks.refresh_titles()
     rows = tasks_today()
+    if voice:
+        return _short_list(rows)
     if not rows:
         return "Nothing left to do today."
     return "Still to do today: " + ", ".join(_listed(row) for row in rows) + "."
 
 
+def _short_list(rows):
+    """The voice wording of "what's on my list", counting only what is left:
+    none, up to three named in full, or the count and the first three."""
+    if not rows:
+        return "Nothing left today."
+    names = [_carried_title(row) for row in rows]
+    count = schedules._words(len(rows)).capitalize() if len(rows) < 31 else str(len(rows))
+    if len(rows) == 1:
+        return f"{count} left today: {names[0]}."
+    if len(rows) == 2:
+        return f"{count} left today: {names[0]} and {names[1]}."
+    if len(rows) == 3:
+        return f"{count} left today: {names[0]}, {names[1]}, and {names[2]}."
+    more = schedules._words(len(rows) - 3)
+    return f"{count} left today: {', '.join(names[:3])}, and {more} more."
+
+
+def _carried_title(row):
+    """A title as spoken in the short list: a weekly item carried from a
+    missed day says so ("Stretch, from Sunday")."""
+    from database import carried_from
+    task_id, text, recurrence = row
+    if recurrence is None:
+        return text
+    day = carried_from(task_id)
+    return f"{text}, from {date.fromisoformat(day).strftime('%A')}" if day else text
+
+
 def _listed(row):
     """A title as read out, with a repeating task marked: "Reading (daily)",
-    "Stretch (Sundays)"."""
+    "Stretch (Sundays)", "Run B (2× a week)", "Stretch (from Sunday)"."""
     task_id, text, recurrence = row
     if recurrence is None:
         return text
     task = get_task(task_id)
-    label = task_scheduling.repeat_label(weekdays_list(task["weekdays"] if task else None))
-    return f"{text} ({label.lower() if label == 'Daily' else label})"
+    label = schedules.label(task) if task else "Daily"
+    shown = label.lower() if label == "Daily" else label
+    from database import carried_from
+    day = carried_from(task_id)
+    if day:
+        shown += f", from {date.fromisoformat(day).strftime('%A')}"
+    return f"{text} ({shown})"
 
 
 # ── Rename, move, repeat edits and undo (migration 052) ──
@@ -544,6 +660,8 @@ def task_move_tool(task, to):
             raise SpokenNotice(f"{text} can't be skipped today. Nothing was changed.")
         after = date.fromisoformat(plan["next"]) if plan.get("next") else next_scheduled_day(get_task(task_id), today)
         return f"Skipped {text} today. It's next on {after.strftime('%A')}."
+    if where == "weekday":
+        return _move_in_week(task_id, text, plan["weekday"])
     if recurrence is not None:
         raise SpokenNotice(f"{text} repeats, so it can only move to tomorrow. Nothing was changed.")
     if where == "backlog":
@@ -574,20 +692,27 @@ def task_move_tool(task, to):
         "properties": {"task": _TASK_WORDS,
                        "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7},
                                     "description": "ISO weekdays (1 Monday to 7 Sunday) it should repeat on"},
-                       "stop": {"type": "boolean", "description": "true to stop it repeating"}},
+                       "stop": {"type": "boolean", "description": "true to stop it repeating"},
+                       "schedule": {"type": "object",
+                                    "description": "A stored schedule for 'every other day' or 'three times "
+                                                   "a week': {\"kind\":\"every_n_days\",\"n\":2,\"anchor\":"
+                                                   "\"YYYY-MM-DD\"} or {\"kind\":\"per_week\",\"n\":3}"}},
         "required": ["task"],
     },
     permission=Permission.WRITE,
     returns_to_model=False,
     min_tier="hokage",
 )
-def task_repeat_edit_tool(task, weekdays=None, stop=False):
+def task_repeat_edit_tool(task, weekdays=None, stop=False, schedule=None):
     task_id, text, recurrence = _the_task(task)
     if recurrence is None:
         raise SpokenNotice(f"{text} doesn't repeat. Nothing was changed.")
     plan = _plan()
     if plan:
         stop, weekdays = plan.get("stop", False), plan.get("weekdays")
+        schedule = plan.get("schedule")
+    if schedule is not None and not stop:
+        return _set_schedule(task_id, text, schedule)
     if stop:
         # Stopping keeps the history: the task is archived, like "stop X for good".
         if not archive_task(task_id, kind="task_repeat", summary=f"stopping {text} repeating"):
@@ -607,8 +732,54 @@ def task_repeat_edit_tool(task, weekdays=None, stop=False):
         except tracks.TrackRefused as exc:
             raise SpokenNotice(exc.said) from None
         return f"{text} now repeats {words}."
+    # Days chosen the 052 way clear any stored schedule: it would win.
     outcome, _change = edit_task(task_id, kind="task_repeat", summary=f"making {text} repeat {words}",
-                                 weekdays=stored)
+                                 weekdays=stored, schedule=None)
+    if outcome != "ok":
+        raise SpokenNotice("That task is no longer active. Nothing was changed.")
+    return f"{text} now repeats {words}."
+
+
+def _move_in_week(task_id, text, weekday):
+    """"Move Run B to Thursday": its layout row and its days, one undoable change."""
+    from contextlib import closing
+    import database
+    with closing(_conn()) as conn:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tasks WHERE id = ? AND archived_at IS NULL", (task_id,)).fetchone()
+            if row is None:
+                raise SpokenNotice("That task is no longer active. Nothing was changed.")
+            name = schedules.WEEKDAY_NAMES[weekday - 1]
+            change = task_changes.Change(conn, "task_move", f"moving {text} to {name}")
+            try:
+                schedules.move_in_week(conn, change, dict(row), weekday)
+            except schedules.ScheduleError as exc:
+                raise SpokenNotice(f"{exc} Nothing was changed.") from None
+            change.commit(database.task_clock())
+    return f"Moved {text} to {name}."
+
+
+def _set_schedule(task_id, text, schedule):
+    """Write a stored schedule (every n days, n times a week) for a task, or
+    for its track, in one undoable change."""
+    try:
+        clean = schedules.validate(schedule)
+    except schedules.ScheduleError as exc:
+        raise SpokenNotice(f"{exc} Nothing was changed.") from None
+    words = schedules.spoken(clean)
+    row = get_task(task_id)
+    if row is not None and row.get("track_id"):
+        import tracks
+        try:
+            tracks.set_schedule(row["track_id"], clean, summary=f"making {text} repeat {words}")
+        except tracks.TrackRefused as exc:
+            raise SpokenNotice(exc.said) from None
+        return f"{text} now repeats {words}."
+    import json
+    outcome, _change = edit_task(task_id, kind="task_repeat", summary=f"making {text} repeat {words}",
+                                 schedule=json.dumps(clean, sort_keys=True, separators=(",", ":")),
+                                 weekdays=schedules.legacy_weekdays(clean))
     if outcome != "ok":
         raise SpokenNotice("That task is no longer active. Nothing was changed.")
     return f"{text} now repeats {words}."
@@ -625,7 +796,10 @@ def task_repeat_edit_tool(task, weekdays=None, stop=False):
 )
 def task_undo_tool():
     import tasks_view
+    # "Cancel that" right after a change (looser wording 3.4) names the change
+    # it means. It must still be the newest one, or nothing is undone.
+    change_id = (AUTHORIZED_PLAN.get() or {}).get("change_id")
     try:
-        return tasks_view.undo()["said"]
+        return tasks_view.undo(change_id)["said"]
     except task_changes.UndoRefused as exc:
         raise SpokenNotice(exc.said) from None

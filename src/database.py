@@ -6,6 +6,8 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import pauses
+import schedules
 import task_changes
 from config import DAY_STARTS_AT_HOUR, RECALL_MIN_DF, RRF_K, db_path
 
@@ -1456,6 +1458,350 @@ def _migration_053_tracks(conn):
     conn.execute("CREATE INDEX tasks_by_track ON tasks (track_id) WHERE track_id IS NOT NULL")
 
 
+def _add_text_column(conn, table, name):
+    """ADD COLUMN <name> TEXT unless it is already there as a plain nullable
+    TEXT column (a rehearsal or a second start finds it); any other shape is
+    refused loudly, like 052's weekdays column."""
+    columns = {row[1].casefold(): row for row in conn.execute(f"PRAGMA table_info({table})")}
+    existing = columns.get(name)
+    if existing is None:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+        return
+    _, _, kind, required, default, primary_key = existing
+    if (kind.upper() != "TEXT" or required or primary_key
+            or (default is not None and str(default).strip().upper() != "NULL")):
+        raise sqlite3.OperationalError(f"Incompatible {table}.{name} column")
+
+
+def _migration_054_pauses_and_schedules(conn):
+    """Piece A of docs/work/pause-schedules-coach-contract.md: pauses, flexible
+    schedules, the weekly layout and the weekly grace setting. Additive: no
+    existing row changes, and old code ignores the new columns and tables.
+
+    schedule is JSON (daily, weekdays, every_n_days, per_week) and wins over
+    recurrence and weekdays when set; category and intensity feed the group
+    pause and the hard day rule. pauses is computed from its dates, so nothing
+    depends on a job having run; pause_notices holds what was already said, so
+    undo's after-image check never touches the pause row. week_plan is the
+    weekly layout. task_settings holds one stored value per name (the weekly
+    grace, default 3 task days).
+
+    The contract's body says 055; this branch deploys before SEC5, so the
+    number here is 054 and SEC5 renumbers its own to 057.
+
+    Amendment 1 (daily steps from Oura) is folded in here, since nothing of
+    054 is deployed: tracks.kind takes 'metric' (the CHECK made in 053 is
+    widened by a rebuild of tracks, in this transaction), metric_readings
+    holds the last Oura reading of each metric track per day (also the 15
+    minute cache and what the weekly average reads), and metric_notices holds
+    the one evening nudge a day."""
+    _widen_track_kinds(conn)
+    for table in ("tasks", "tracks"):
+        for name in ("schedule", "category", "intensity"):
+            _add_text_column(conn, table, name)
+    conn.execute("""
+        CREATE TABLE pauses (
+            -- AUTOINCREMENT: undo deletes a pause row, and a plain rowid would
+            -- hand its id to the next pause, so a restore card or a notice kept
+            -- for the old one would follow it (review, Nov 30 2026).
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_kind TEXT NOT NULL CHECK (target_kind IN ('task', 'track', 'group')),
+            target_id INTEGER,
+            group_name TEXT,
+            start_day TEXT NOT NULL,
+            resume_day TEXT,
+            check_in_day TEXT,
+            check_in_question TEXT,
+            reason_private TEXT,
+            created_at TEXT NOT NULL,
+            resumed_at TEXT,
+            resumed_by TEXT CHECK (resumed_by IS NULL OR resumed_by IN ('him', 'auto', 'approval'))
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX pauses_one_open ON pauses "
+                 "(target_kind, COALESCE(target_id, -1), COALESCE(group_name, '')) WHERE resumed_at IS NULL")
+    conn.execute("""
+        CREATE TABLE pause_notices (
+            pause_id INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('headsup_reply', 'headsup_push', 'check_in')),
+            delivered_at TEXT NOT NULL,
+            PRIMARY KEY (pause_id, kind)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE week_plan (
+            id INTEGER PRIMARY KEY,
+            weekday INTEGER NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+            position INTEGER NOT NULL,
+            item_kind TEXT NOT NULL CHECK (item_kind IN ('hevy_routine', 'task', 'track')),
+            item_id INTEGER,
+            routine_id TEXT,
+            routine_title TEXT,
+            body TEXT CHECK (body IS NULL OR body IN ('upper', 'lower', 'full')),
+            after_position INTEGER,
+            alt_group TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX week_plan_by_day ON week_plan (weekday, position)")
+    # Amendment 2 (review, Nov 30 2026): the task day a weekly item done late
+    # was completed on, kept beside the missed due day in `date`. NULL means
+    # done on its own day. Counts read the day it was done; the track, the
+    # streaks and the week read `date`, as if done on time.
+    _add_text_column(conn, "task_completions", "completed_on")
+    conn.execute("CREATE TABLE task_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO task_settings (name, value) VALUES ('weekly_grace_days', '3')")
+    conn.execute("""
+        CREATE TABLE metric_readings (
+            track_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            value INTEGER,
+            as_of TEXT,
+            fetched_at TEXT,
+            attempted_at TEXT NOT NULL,
+            PRIMARY KEY (track_id, day)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE metric_notices (
+            day TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('steps_nudge')),
+            delivered_at TEXT NOT NULL,
+            PRIMARY KEY (day, kind)
+        )
+    """)
+
+
+def _widen_track_kinds(conn):
+    """Let tracks.kind be 'metric'. SQLite cannot change a CHECK, so tracks is
+    rebuilt inside the migration's one transaction: the same columns in the
+    same order, every row copied with its id, its indexes made again. Nothing
+    to do when the CHECK already allows it (a rehearsal or a second start)."""
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tracks'").fetchone()[0]
+    if "'metric'" in sql:
+        return
+    new_sql = sql.replace("'simple', 'passive')", "'simple', 'passive', 'metric')", 1)
+    if new_sql == sql:
+        raise sqlite3.OperationalError("tracks.kind CHECK not recognised")
+    indexes = [row[0] for row in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tracks' AND sql IS NOT NULL")]
+    count = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+    conn.execute(re.sub(r"(?i)^\s*CREATE\s+TABLE\s+\"?tracks\"?", "CREATE TABLE tracks_rebuilt", new_sql))
+    conn.execute("INSERT INTO tracks_rebuilt SELECT * FROM tracks")
+    if conn.execute("SELECT COUNT(*) FROM tracks_rebuilt").fetchone()[0] != count:
+        raise sqlite3.OperationalError("tracks rebuild lost rows")
+    conn.execute("DROP TABLE tracks")
+    conn.execute("ALTER TABLE tracks_rebuilt RENAME TO tracks")
+    for index in indexes:
+        conn.execute(index)
+
+
+def _add_column_once(conn, table, name, declaration, kind):
+    """ADD COLUMN unless a column of that name and type is already there (a
+    rehearsal or a second start finds it). A column of another type is
+    refused loudly, as _add_text_column does."""
+    columns = {row[1].casefold(): row for row in conn.execute(f"PRAGMA table_info({table})")}
+    existing = columns.get(name)
+    if existing is None:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        return
+    if existing[2].upper() != kind:
+        raise sqlite3.OperationalError(f"Incompatible {table}.{name} column")
+
+
+def _migration_055_placements(conn):
+    """Piece B of docs/work/pause-schedules-coach-contract.md: optional
+    calendar placement. Additive: old code ignores the new columns and tables.
+
+    placed is set only once the duration is known. window_start and
+    window_end are "HH:MM". placements holds one row per block MILES put on
+    the MILES calendar for an item on a day; at most one is active per item
+    and day. outcome records what the last Google write did (created, moved,
+    not_moved, not_removed, pending or unknown), so an unknown one is read
+    back and retried by the next run. placement_misses holds the days a run
+    found no slot for an item, which the Task's placement_note reads.
+
+    The contract's body says 056; this branch deploys before SEC5, so the
+    number here is 055."""
+    for table in ("tasks", "tracks"):
+        _add_column_once(conn, table, "placed", "INTEGER NOT NULL DEFAULT 0", "INTEGER")
+        _add_text_column(conn, table, "window_start")
+        _add_text_column(conn, table, "window_end")
+        _add_column_once(conn, table, "duration_min", "INTEGER", "INTEGER")
+    conn.execute("""
+        CREATE TABLE placements (
+            id INTEGER PRIMARY KEY,
+            item_kind TEXT NOT NULL CHECK (item_kind IN ('task', 'track')),
+            item_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            event_id TEXT,
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('active', 'removed')),
+            outcome TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX placements_one_active ON placements (item_kind, item_id, day) "
+                 "WHERE state = 'active'")
+    conn.execute("CREATE INDEX placements_by_day ON placements (day, state)")
+    conn.execute("""
+        CREATE TABLE placement_misses (
+            item_kind TEXT NOT NULL,
+            item_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            PRIMARY KEY (item_kind, item_id, day)
+        )
+    """)
+
+
+def _without_kind_check(sql):
+    """The approvals CREATE statement with any CHECK on the kind column taken
+    out, or None when there is none. Only the kind column's own definition is
+    touched; every other column, default and UNIQUE stays as written."""
+    body_start = sql.index("(") + 1
+    depth, start, parts = 0, body_start, []
+    for i in range(body_start, len(sql)):
+        ch = sql[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                parts.append((start, i))
+                break
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append((start, i))
+            start = i + 1
+    constraint = re.compile(r"\s*(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|UNIQUE|PRIMARY|FOREIGN)\b", re.I)
+    columns = [re.match(r"\s*\"?(\w+)", sql[b:e]).group(1).casefold() for b, e in parts
+               if not constraint.match(sql[b:e]) and re.match(r"\s*\"?\w", sql[b:e])]
+    changed, kept = False, []
+    for begin, end in parts:
+        part = sql[begin:end]
+        if constraint.match(part) and re.match(r"\s*(?:CONSTRAINT\s+\S+\s+)?CHECK\b", part, re.I) \
+                and re.search(r"\bkind\b", part, re.I):
+            # A table level CHECK on kind (review, Nov 30 2026). Dropped whole,
+            # and only when it names no other column, so nothing else loosens.
+            bare = re.sub(r"'(?:[^']|'')*'", "''", part)       # a kind named in quotes is not a column
+            others = {name for name in columns if name != "kind" and re.search(rf"\b{name}\b", bare, re.I)}
+            if others:
+                raise sqlite3.OperationalError("approvals has a CHECK on kind together with other columns")
+            changed = True
+            continue
+        if re.match(r"\s*\"?kind\"?\s", part, re.I):
+            found = re.search(r"\bCHECK\s*\(", part, re.I)
+            if found:
+                depth, i = 0, found.end() - 1
+                while i < len(part):
+                    if part[i] == "(":
+                        depth += 1
+                    elif part[i] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    i += 1
+                part = part[:found.start()] + part[i + 1:]
+                changed = True
+        kept.append(part)
+    if not changed:
+        return None
+    return sql[:body_start] + ",".join(kept) + sql[parts[-1][1]:]
+
+
+def _rebuild_approvals_without_kind_check(conn):
+    """When approvals has a CHECK on kind, rebuild it inside the migration's
+    one transaction: the same columns in the same order, every row copied with
+    its id, its indexes made again, and the AUTOINCREMENT counter kept, so no
+    id is ever handed out twice. Returns True when it rebuilt."""
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").fetchone()[0]
+    new_sql = _without_kind_check(sql)
+    if new_sql is None:
+        return False
+    indexes = [row[0] for row in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'approvals' AND sql IS NOT NULL")]
+    seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'approvals'").fetchone()
+    count = conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+    conn.execute(re.sub(r"(?i)^\s*CREATE\s+TABLE\s+\"?approvals\"?", "CREATE TABLE approvals_rebuilt", new_sql))
+    conn.execute("INSERT INTO approvals_rebuilt SELECT * FROM approvals")
+    if conn.execute("SELECT COUNT(*) FROM approvals_rebuilt").fetchone()[0] != count:
+        raise sqlite3.OperationalError("approvals rebuild lost rows")
+    conn.execute("DROP TABLE approvals")
+    conn.execute("ALTER TABLE approvals_rebuilt RENAME TO approvals")
+    for index in indexes:
+        conn.execute(index)
+    if seq is not None:
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'approvals'")
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('approvals', ?)", (seq[0],))
+    return True
+
+
+def _migration_056_hevy_coach(conn):
+    """Piece C of docs/work/pause-schedules-coach-contract.md: Hevy edit
+    approvals, the progression coach and the resume of Skill A.
+
+    approvals gains detail (the full before and after a card shows, up to
+    60,000 characters). payload and expires_at already exist since 039. If
+    approvals ever carries a CHECK on kind, the table is rebuilt first, in this
+    same transaction, keeping every row and id (it has none in 039).
+
+    lift_overrides holds a lift's equipment and whether it is coached at one
+    rep in reserve (the seed fills it). hevy_saved_sets is the saved record of
+    what to put back into each routine when Skill A resumes, one row per
+    routine. hevy_coach_sessions holds what the coach read from each logged
+    lift (for stall counting), and hevy_coach_events the coach's own clock
+    (when coaching started, when a deload began).
+
+    The contract's body says 057; this branch deploys before SEC5, so the
+    number here is 056."""
+    _rebuild_approvals_without_kind_check(conn)
+    _add_text_column(conn, "approvals", "detail")
+    conn.execute("""
+        CREATE TABLE lift_overrides (
+            template_id TEXT PRIMARY KEY,
+            equipment TEXT CHECK (equipment IS NULL OR equipment IN
+                                  ('barbell', 'dumbbell', 'machine', 'cable', 'bodyweight')),
+            one_rir INTEGER NOT NULL DEFAULT 0 CHECK (one_rir IN (0, 1))
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE hevy_saved_sets (
+            id INTEGER PRIMARY KEY,
+            task_id INTEGER NOT NULL,
+            routine_id TEXT NOT NULL,
+            routine_title TEXT,
+            restore TEXT NOT NULL DEFAULT '[]',
+            remove TEXT NOT NULL DEFAULT '[]',
+            aliases TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            UNIQUE (task_id, routine_id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE hevy_coach_sessions (
+            id INTEGER PRIMARY KEY,
+            workout_id TEXT NOT NULL,
+            workout_start TEXT NOT NULL,
+            routine_id TEXT,
+            template_id TEXT NOT NULL,
+            weight_kg REAL,
+            total_reps INTEGER NOT NULL DEFAULT 0,
+            top INTEGER NOT NULL DEFAULT 0,
+            outcome TEXT NOT NULL CHECK (outcome IN ('counted', 'skipped_1rir', 'deload_week')),
+            UNIQUE (workout_id, template_id)
+        )
+    """)
+    conn.execute("CREATE INDEX hevy_coach_sessions_by_lift ON hevy_coach_sessions (template_id, workout_start)")
+    conn.execute("""
+        CREATE TABLE hevy_coach_events (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('started', 'deload_started')),
+            at TEXT NOT NULL,
+            approval_id INTEGER
+        )
+    """)
+
+
 # The reply text of a finished request is kept a day, so a lost response can be
 # replayed, then erased. The row stays a week as proof the id was used, then goes.
 RECEIPT_REPLY_HOURS = 24
@@ -1581,10 +1927,19 @@ def skip_task_if_due(task_id, day, log=None):
                 return "inactive"
             if task["recurrence"] is None:
                 return "not_daily"
+            if pauses.paused_on(conn, dict(task), day) is not None:
+                return "paused"
             if task["start_date"] and task["start_date"] > day:
                 return "not_started"
-            if not scheduled_on(task, day):
+            found = schedules.presence(conn, dict(task), day, day)
+            if not found.shown:
+                if (scheduled_on(task, day) and conn.execute(
+                        "SELECT 1 FROM task_skips WHERE task_id = ? AND date = ?", (task_id, day)).fetchone()):
+                    return "already"
                 return "not_today"
+            # A weekly item carried from a missed day is skipped for that day
+            # (it gets no grace then), so it leaves today's list and stays gone.
+            day = found.due_day
             if conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
                             (task_id, day)).fetchone():
                 return "done"
@@ -1658,9 +2013,12 @@ MIGRATIONS = [
     (49, _migration_049_receipt_expiry_columns),
     (50, _migration_050_history_channel),
     (51, _migration_051_timing_stage_columns),
-    # SEC5 (infra/sec5-tokens) deploys after these and takes 54.
+    # SEC5 (infra/sec5-tokens) deploys after these and takes 57.
     (52, _migration_052_task_weekdays_and_changes),
     (53, _migration_053_tracks),
+    (54, _migration_054_pauses_and_schedules),
+    (55, _migration_055_placements),
+    (56, _migration_056_hevy_coach),
 ]
 
 # Migrations from this one on run inside one transaction with their version update.
@@ -3053,19 +3411,30 @@ def _iso_weekday(day):
     return date.fromisoformat(day).isoweekday()
 
 
-# A recurring task with weekdays is on a day only when the day's ISO weekday is
-# in its list. Used inside the task queries with the day's weekday bound as :iso.
-_ON_WEEKDAY = "(weekdays IS NULL OR instr(',' || weekdays || ',', ',' || :iso || ',') > 0)"
-
-
 def scheduled_on(task, day):
-    """Whether a recurring task (a dict) is due on `day` by its weekdays."""
-    days = weekdays_list(task["weekdays"] if "weekdays" in task.keys() else None)
-    return days is None or _iso_weekday(day) in days
+    """Whether a recurring task (a dict) is due on `day` by its schedule alone
+    (daily, weekdays, every n days, or an allowed day of a per week item). A
+    pause, a skip, a completion and the hard day rule are not looked at: the
+    presence of an item on a list is schedules.presence."""
+    return schedules.due_on_calendar(task, day)
+
+
+def _presence_of(conn, task, day, today):
+    """The recurring task's presence on `day`, with the fields a list needs
+    set on its dict: carried_from, week_count, schedule_note. None when it
+    is not on that day's list."""
+    found = schedules.presence(conn, task, day, today)
+    if not found.shown:
+        return None
+    task["carried_from"] = found.carried_from
+    task["week_count"] = found.week_count
+    task["schedule_note"] = found.note
+    return found
 
 
 def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None, minutes=None,
-             short_title=None, *, start_date=None, weekdays=None, log=None, conn=None):
+             short_title=None, *, start_date=None, weekdays=None, schedule=None, category=None,
+             intensity=None, log=None, conn=None):
     """Save a task and return its id. With conn the insert and its change row
     join the caller's open transaction and are neither committed nor closed
     here. recurrence is None for a one time task or 'daily'; the table's CHECK
@@ -3081,7 +3450,22 @@ def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None,
     now = now or task_clock()
     if weekdays is not None and recurrence != "daily":
         raise ValueError("weekdays are only for a repeating task")
-    weekdays = weekdays_text(weekdays)
+    if schedule is not None:
+        # A stored schedule (piece A) wins over weekdays, and writes the 052
+        # weekdays beside it so old code shows a weekdays item on its days.
+        if recurrence != "daily":
+            raise ValueError("a schedule is only for a repeating task")
+        if weekdays is not None:
+            raise ValueError("send a schedule or weekdays, not both")
+        schedule = schedules.validate(schedule)
+        weekdays = schedules.legacy_weekdays(schedule)
+        schedule = json.dumps(schedule, sort_keys=True, separators=(",", ":"))
+    else:
+        weekdays = weekdays_text(weekdays)
+    if category is not None and category not in schedules.CATEGORIES:
+        raise ValueError("category must be workout, cardio, reading or other")
+    if intensity is not None and intensity not in schedules.INTENSITIES:
+        raise ValueError("intensity must be hard or easy")
     if start_date is not None:
         if recurrence != "daily":
             raise ValueError("start_date is only for daily tasks")
@@ -3100,9 +3484,10 @@ def add_task(text, recurrence=None, now=None, scheduled_for=None, due_date=None,
         if offset == 0:
             start_date = None
     insert = ("INSERT INTO tasks (text, recurrence, created_at, scheduled_for, due_date, minutes, "
-              "short_title, start_date, weekdays) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+              "short_title, start_date, weekdays, schedule, category, intensity) "
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     values = (text, recurrence, now.isoformat(), scheduled_for, due_date, minutes, short_title,
-              start_date, weekdays)
+              start_date, weekdays, schedule, category, intensity)
 
     def write(conn):
         task_id = conn.execute(insert, values).lastrowid
@@ -3128,6 +3513,14 @@ class TaskNotDue(ValueError):
     """A recurring task cannot be marked done on a day its weekdays leave out."""
 
 
+class TaskPaused(ValueError):
+    """A paused item cannot be completed, reopened or skipped on a paused day."""
+
+
+class TaskMetric(ValueError):
+    """A metric task (daily steps) checks itself; it is never completed by hand."""
+
+
 class TaskNothingToDo(ValueError):
     """A track task has no assignment right now, so there is nothing to complete."""
 
@@ -3147,6 +3540,10 @@ def complete_task(task_id, now=None, day=None, log=None):
     captured = now or task_clock()
     result, task = apply_task_completion(
         task_id, complete=True, now=captured, today=day or task_day(captured), expected_day=None, log=log)
+    if result == "paused":
+        raise TaskPaused("The task is paused today")
+    if result == "metric":
+        raise TaskMetric("This one checks itself from your Oura ring.")
     if result == "not_started":
         raise TaskNotStarted(task["start_date"])
     if result == "skipped":
@@ -3158,10 +3555,16 @@ def complete_task(task_id, now=None, day=None, log=None):
     return result == "ok"
 
 
-def _record_task_completion(conn, task_id, day, now):
-    conn.execute(
-        "INSERT OR IGNORE INTO task_completions (task_id, date) VALUES (?, ?)",
-        (task_id, day))
+def _record_task_completion(conn, task_id, day, now, completed_on=None):
+    """completed_on is the task day a weekly item carried from `day` was done
+    on (Amendment 2); None when it was done on its own day."""
+    if completed_on is not None and completed_on != day:
+        conn.execute("INSERT OR IGNORE INTO task_completions (task_id, date, completed_on) VALUES (?, ?, ?)",
+                     (task_id, day, completed_on))
+    else:
+        conn.execute(
+            "INSERT OR IGNORE INTO task_completions (task_id, date) VALUES (?, ?)",
+            (task_id, day))
     # One time status and its completion must agree. Daily status is per occurrence.
     conn.execute(
         "UPDATE tasks SET status = 'done', updated_at = ? "
@@ -3186,30 +3589,46 @@ def tasks_today(now=None):
     moved or done is settled."""
     today = task_day(now)
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     try:
-        # A task with weekdays is on today's list only on those days (052).
-        rows = conn.execute(f"""
-            SELECT t.id, t.text, t.recurrence, t.track_id, t.track_role FROM tasks t
+        # Whether a repeating task is on today's list is schedules.presence
+        # (its days, its pause, the weekly grace), asked below; here only the
+        # rows that could be are fetched.
+        rows = conn.execute("""
+            SELECT t.* FROM tasks t
             WHERE t.archived_at IS NULL
-              AND ((t.recurrence IS NOT NULL AND (t.start_date IS NULL OR t.start_date <= :today)
-                    AND {_ON_WEEKDAY.replace('weekdays', 't.weekdays')})
+              AND ((t.recurrence IS NOT NULL AND (t.start_date IS NULL OR t.start_date <= :today))
                    OR (t.recurrence IS NULL AND t.status = 'pending'
                        AND t.scheduled_for IS NOT NULL AND t.scheduled_for <= :today))
               AND NOT EXISTS (
                   SELECT 1 FROM task_completions c
                   WHERE c.task_id = t.id
-                    AND (t.recurrence IS NULL OR c.date = :today))
+                    AND (t.recurrence IS NULL OR c.date = :today OR c.completed_on = :today))
               AND NOT EXISTS (
                   SELECT 1 FROM task_skips s WHERE s.task_id = t.id AND s.date = :today)
             ORDER BY t.id
-        """, {"today": today, "iso": _iso_weekday(today)}).fetchall()
+        """, {"today": today}).fetchall()
+        rows = [dict(row) for row in rows]
+        rows = [row for row in rows
+                if row["recurrence"] is None or _presence_of(conn, row, today, today) is not None]
     finally:
         conn.close()
     # Track tasks get today's computed title, and one with nothing to show
     # (no reading book, no pending overview) is left out (migration 053).
-    shaped = _shape_track_rows([{"id": r[0], "text": r[1], "recurrence": r[2], "track_id": r[3],
-                                 "track_role": r[4]} for r in rows], today)
+    shaped = _shape_track_rows(rows, today)
     return [(task["id"], task["text"], task["recurrence"]) for task in shaped]
+
+
+def carried_from(task_id, day=None):
+    """The missed day a weekly item is carried from on `day` (Amendment 2), or
+    None when it is on its own day or not carried."""
+    day = day or task_day()
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None or row["recurrence"] is None:
+            return None
+        return schedules.presence(conn, dict(row), day, day).carried_from
 
 
 def archive_task(task_id, now=None, *, kind="task_archive", summary=None, log=None):
@@ -3228,7 +3647,8 @@ def archive_task(task_id, now=None, *, kind="task_archive", summary=None, log=No
 
 
 # The columns edit_task may write. Anything else is a programming error.
-_EDITABLE = frozenset({"text", "scheduled_for", "due_date", "weekdays", "archived_at"})
+_EDITABLE = frozenset({"text", "scheduled_for", "due_date", "weekdays", "archived_at",
+                       "schedule", "category", "intensity"})
 
 
 def edit_task(task_id, *, kind, summary, now=None, touch=True, **fields):
@@ -3265,6 +3685,9 @@ def edit_task(task_id, *, kind, summary, now=None, touch=True, **fields):
                 values.append(stamp)
             conn.execute(f"UPDATE tasks SET {', '.join(f'{n} = ?' for n in names)} WHERE id = ?",
                          values + [task_id])
+            if fields.get("archived_at"):
+                # Archiving a paused item ends its pause, in this change.
+                pauses.end_for_archived(conn, change, "task", task_id)
             return "ok", change.commit(task_clock())
 
 
@@ -3317,7 +3740,14 @@ def task_candidates(day):
             WHERE archived_at IS NULL AND (recurrence IS NOT NULL OR status = 'pending')
             ORDER BY id
         """, {"day": day}).fetchall()
-        return _shape_track_rows([dict(row) for row in rows], day)
+        found = [dict(row) for row in rows]
+        # paused_today lets a caller refuse "I did X" for a paused item in words
+        # instead of matching some other task; hidden per week items stay in.
+        pause_rows = pauses.all_rows(conn)
+        for task in found:
+            task["paused_today"] = (task["recurrence"] is not None
+                                    and pauses.paused_on(conn, task, day, pause_rows) is not None)
+        return _shape_track_rows(found, day)
 
 
 def tasks_settled_on(day):
@@ -3430,8 +3860,9 @@ def add_list_item(list_id, text, now=None):
             "INSERT INTO list_items (list_id, text, created_at) VALUES (?, ?, ?)",
             (list_id, text, now.isoformat()))
         # The running tool call's change record commits with the item, or
-        # neither does (task_changes.record_in).
-        task_changes.record_in(conn)
+        # neither does. It lists the new row, so "undo that" can take the item
+        # off again (task_changes.record_rows).
+        task_changes.record_rows(conn, [("list_items", {"id": cursor.lastrowid}, None)])
         conn.commit()
         return cursor.lastrowid, True
     finally:
@@ -3517,12 +3948,14 @@ def check_list_item(item_id, now=None):
     now = now or datetime.now()
     conn = sqlite3.connect(DB_PATH)
     try:
+        before = task_changes.snapshot(conn, "list_items", {"id": item_id})
         cursor = conn.execute(
             "UPDATE list_items SET checked = 1, checked_at = ? "
             "WHERE id = ? AND checked = 0",
             (now.isoformat(), item_id))
         if cursor.rowcount > 0:
-            task_changes.record_in(conn)
+            # With the row's before image, so an undo puts the item back.
+            task_changes.record_rows(conn, [("list_items", {"id": item_id}, before)])
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -3707,7 +4140,8 @@ def latest_phone_presence():
 
 _TASK_COLUMNS = ("id, text, recurrence, status, scheduled_for, must_do, notes, source, "
                  "assignment_id, topic_id, calendar_event_id, created_at, updated_at, due_date, "
-                 "minutes, short_title, start_date, weekdays, track_id, track_role")
+                 "minutes, short_title, start_date, weekdays, track_id, track_role, "
+                 "schedule, category, intensity")
 
 
 def _task_dict(row, done_on=None):
@@ -3758,6 +4192,15 @@ def apply_task_completion(task_id, *, complete, now, today, expected_day, log=No
                 return "inactive", None
             if expected_day is not None and expected_day != today:
                 return "day_changed", None
+            if task["recurrence"] is not None and pauses.paused_on(conn, dict(task), today) is not None:
+                # Computed from the pause's dates. Complete, reopen and skip all
+                # refuse on a paused day (409 paused), PATCH and DELETE still work.
+                return "paused", task
+            if task["track_id"] is not None and (conn.execute(
+                    "SELECT kind FROM tracks WHERE id = ?", (task["track_id"],)).fetchone() or ("",))[0] == "metric":
+                # A metric task (daily steps) checks itself from Oura; it is
+                # neither completed nor reopened by hand (Amendment 1).
+                return "metric", task
             if task["recurrence"] is not None and task["start_date"] and task["start_date"] > today:
                 return ("not_started" if complete else "not_done"), task
             if (task["recurrence"] is not None and conn.execute(
@@ -3771,37 +4214,57 @@ def apply_task_completion(task_id, *, complete, now, today, expected_day, log=No
                     return "ok", task
                 done_today = conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
                                           (task_id, today)).fetchone() is not None
-                if task["recurrence"] is not None and not done_today and not scheduled_on(task, today):
-                    return "not_today", task
+                if (not done_today and task["recurrence"] is not None and conn.execute(
+                        "SELECT 1 FROM task_completions WHERE task_id = ? AND completed_on = ?",
+                        (task_id, today)).fetchone()):
+                    # A weekly item already done late today, for its missed day:
+                    # a repeat is a no-op, as for any item done today.
+                    return "ok", task
+                # The day a completion counts for: today, or for a weekly item
+                # carried from a missed day, that day (Amendment 2). A per week
+                # item that isn't shown today still counts when he says it.
+                due_day = today
+                if task["recurrence"] is not None and not done_today:
+                    found = schedules.presence(conn, dict(task), today, today)
+                    if found.shown:
+                        due_day = found.due_day
+                    elif not found.hidden_ok:
+                        return "not_today", task
                 current = None
                 if task["track_id"] is not None:
                     import tracks
-                    current = tracks.assignment_in(conn, dict(task), today, feeds)
+                    current = tracks.assignment_in(conn, dict(task), due_day, feeds)
                     if (assignment is not None and assignment != current) or (not done_today and current is None):
                         return "assignment_changed", task
                 change = task_changes.Change(conn, "task_complete", f"marking {task['text']} done")
             else:
                 change = task_changes.Change(conn, "task_reopen", f"reopening {task['text']}")
+                reopen_day = today
+                if task["recurrence"] is not None and not conn.execute(
+                        "SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
+                        (task_id, today)).fetchone():
+                    # A weekly item done late was recorded on its missed day.
+                    reopen_day = schedules.late_completion_day(conn, dict(task), today) or today
             change.track("tasks", {"id": task_id})
             if complete:
-                change.track("task_completions", {"task_id": task_id, "date": today})
+                change.track("task_completions", {"task_id": task_id, "date": due_day})
                 fresh = not conn.execute("SELECT 1 FROM task_completions WHERE task_id = ? AND date = ?",
-                                         (task_id, today)).fetchone()
-                _record_task_completion(conn, task_id, today, now)
+                                         (task_id, due_day)).fetchone()
+                _record_task_completion(conn, task_id, due_day, now, completed_on=today)
                 if fresh and task["track_id"] is not None:
                     # The track advances inside this same change (migration 053),
                     # so reopen and undo reverse the completion and the advance together.
                     import tracks
-                    note = tracks.on_complete(conn, change, dict(task), today, assignment=current, feeds=feeds)
+                    note = tracks.on_complete(conn, change, dict(task), due_day, assignment=current, feeds=feeds)
                     if log is not None and note:
                         log["track_note"] = note
             elif task["recurrence"] is not None and task["track_id"] is not None and (
-                    reversed_as := _reverse_track_day(conn, change, task, today)) is not None:
+                    reversed_as := _reverse_track_day(conn, change, task, reopen_day)) is not None:
                 if reversed_as == "changed_since":
                     return "changed_since", task
             elif task["recurrence"] is not None:
-                change.track("task_completions", {"task_id": task_id, "date": today})
-                if not _delete_task_completion(conn, task_id, today):
+                change.track("task_completions", {"task_id": task_id, "date": reopen_day})
+                if not _delete_task_completion(conn, task_id, reopen_day):
                     return "not_done", task
             else:
                 if task["status"] != "done":
@@ -3855,11 +4318,15 @@ def tasks_for_day(day, today=None):
         rows = conn.execute(f"""
             SELECT {_TASK_COLUMNS},
                    EXISTS (SELECT 1 FROM task_completions c
-                           WHERE c.task_id = tasks.id AND c.date = :day) AS done_on
+                           WHERE c.task_id = tasks.id
+                             -- Done on that day: on its own day, or a weekly item
+                             -- carried there and done late (Amendment 2). A late
+                             -- completion never counts on the missed day.
+                             AND ((c.date = :day AND (c.completed_on IS NULL OR c.completed_on = :day))
+                                  OR c.completed_on = :day)) AS done_on
             FROM tasks
             WHERE archived_at IS NULL
               AND (recurrence IS NULL OR start_date IS NULL OR start_date <= :day)
-              AND (recurrence IS NULL OR {_ON_WEEKDAY})
               AND NOT (recurrence IS NOT NULL AND EXISTS (
                        SELECT 1 FROM task_skips s WHERE s.task_id = tasks.id AND s.date = :day))
               AND (recurrence IS NOT NULL
@@ -3873,15 +4340,19 @@ def tasks_for_day(day, today=None):
                             OR (status IN ('skipped', 'moved')
                                 AND date(updated_at, :shift) = :day))))
             ORDER BY id
-        """, {"day": day, "today": today, "iso": _iso_weekday(day),
+        """, {"day": day, "today": today,
               "shift": f"-{DAY_STARTS_AT_HOUR} hours"}).fetchall()
+        tasks = []
+        for row in rows:
+            task = dict(row)
+            done_on = task.pop("done_on")
+            # A repeating item is on the day's list by schedules.presence: its
+            # days, its pause, a missed weekly day inside the grace, its week.
+            if task["recurrence"] is not None and _presence_of(conn, task, day, today) is None:
+                continue
+            tasks.append(_task_dict(task, done_on))
     finally:
         conn.close()
-    tasks = []
-    for row in rows:
-        task = dict(row)
-        done_on = task.pop("done_on")
-        tasks.append(_task_dict(task, done_on))
     return _shape_track_rows(tasks, day)
 
 

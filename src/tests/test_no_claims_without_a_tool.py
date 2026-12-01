@@ -156,7 +156,8 @@ def test_honest_replies_are_untouched(turn, db, text):
 
 
 def test_a_flagged_no_change_turn_with_a_claim_is_replaced(turn, db):
-    result = asyncio.run(turn.run("cancel that actually", [], draft="Stopped the daily task: Stretching.",
+    # Not the bare "cancel that", which code now answers itself (looser wording 3.4).
+    result = asyncio.run(turn.run("cancel the thing actually", [], draft="Stopped the daily task: Stretching.",
                                   intent=Intent("no_change")))
     assert result.text == "Nothing was changed."
 

@@ -102,7 +102,7 @@ def state_of(db, track_id):
 # ── Migration 053 ──
 
 def test_054_is_registered_last_and_from_53_adds_only_its_tables(tmp_path, monkeypatch):
-    assert database.MIGRATIONS[-1] == (53, database._migration_053_tracks)
+    assert (53, database._migration_053_tracks) in database.MIGRATIONS
     path = str(tmp_path / "at53.db")
     monkeypatch.setattr(database, "DB_PATH", path)
     with monkeypatch.context() as patch:
@@ -112,8 +112,11 @@ def test_054_is_registered_last_and_from_53_adds_only_its_tables(tmp_path, monke
         conn.execute("INSERT INTO tasks (id, text, recurrence, created_at, weekdays) VALUES (1, 'Task D', 'daily', 't', '7')")
         before = conn.execute("SELECT * FROM tasks").fetchall()
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    database.init_db()
-    database.init_db()
+    with monkeypatch.context() as patch:
+        # 054 has its own test; this one is about what 053 adds.
+        patch.setattr(database, "MIGRATIONS", [e for e in database.MIGRATIONS if e[0] <= 53])
+        database.init_db()
+        database.init_db()
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT version FROM schema_version").fetchone() == (53,)
         after = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -645,6 +648,9 @@ def test_a_tuesday_track_shows_only_on_tuesdays(db, clock):
     at(clock, "2026-12-01T17:00:00")             # a Tuesday
     assert [r[1] for r in database.tasks_today()] == ["Show E"]
     at(clock, "2026-12-02T17:00:00")
+    # Wednesday: Tuesday's slot was missed, so it stays for the grace (Amendment 2).
+    assert [r[1] for r in database.tasks_today()] == ["Show E"]
+    at(clock, "2026-12-05T17:00:00")             # Saturday: the grace (three days) is over
     assert database.tasks_today() == []
 
 

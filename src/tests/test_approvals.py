@@ -298,3 +298,12 @@ def test_send_imessage_only_queues(db, pushes):
     assert "Nothing has been sent" in said
     (row,) = approvals.list_pending()
     assert row["chat_name"] == "Taylor & Mom" and row["status"] == "pending"
+
+
+def test_hevy_and_coach_cards_push_without_lock_screen_buttons():
+    # A routine change is approved only with its before and after on screen (review B1, Dec 1)
+    for kind, title in ((approvals.HEVY_KIND, "Hevy"), (approvals.NOTE_KIND, "Coach")):
+        row = {"kind": kind, "summary": "Lift L1: 60 to 62.5 kg", "payload": "{}"}
+        assert approvals.push_words(row) == (title, "Lift L1: 60 to 62.5 kg", approvals.REVIEW_CATEGORY)
+    imessage = {"kind": "imessage", "summary": "", "payload": "{}", "chat_name": "Alex", "text": "hi"}
+    assert approvals.push_words(imessage)[2] == approvals.APPROVAL_CATEGORY

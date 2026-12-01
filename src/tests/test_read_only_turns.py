@@ -193,7 +193,7 @@ def test_read_outputs_are_the_successful_speakable_read_results_in_order():
                _result("tasks_today", "", False), _result("list_show", "oops", True), _result("list_show", "C.")]
     # get_weather is a read but its text is for the model, so it is not spoken as it stands.
     assert brain._read_outputs(results) == ["A.", "C."]
-    assert brain.SPEAKABLE_READS == {"tasks_today", "list_show"}
+    assert brain.SPEAKABLE_READS == {"tasks_today", "list_show", "pauses_read", "week_read", "steps_read"}
 
 
 def test_the_answer_is_the_reads_only_for_a_read_gate_with_every_change_refused():

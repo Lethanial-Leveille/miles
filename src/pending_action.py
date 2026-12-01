@@ -76,13 +76,18 @@ class _Turn:
     announcements: list = field(default_factory=list)
     app: bool = False
     received_receipt: str | None = None
+    # The conversation's scope (device, channel, actor, conversation id), the
+    # key a question code asked is kept under (conversation_key).
+    scope: object = None
 
 
 _conversations = {}
 _turn_context = ContextVar("pending_conversation_turn", default=None)
 _tool_context = ContextVar("pending_proposal_tool", default=None)
 _YES = {"yes", "yes please", "yes go ahead", "yes do it", "go ahead", "do it", "yeah", "yeah do it", "i confirm"}
-_NO = {"no", "no thanks", "no cancel", "cancel", "cancel it", "do not do it", "don't do it"}
+_NO = {"no", "no thanks", "no cancel", "cancel", "cancel it", "do not do it", "don't do it",
+       # Looser wording 3.4: these decline a waiting proposal too. A decline runs nothing.
+       "cancel that", "never mind", "nevermind", "scratch that", "forget it"}
 
 
 @contextmanager
@@ -98,7 +103,7 @@ def committed_turn(scope, tier, utterance, cancelled, delivery=None, *, app=Fals
         state.index += 1
         state.last_active = now
         context = _Turn(state, state.index, tier, utterance, cancelled, delivery,
-                        app=app, received_receipt=receipt)
+                        app=app, received_receipt=receipt, scope=scope)
         state.active = context
     token = _turn_context.set(context)
     try:
@@ -310,6 +315,14 @@ def current_turn():
         return ("live", id(context.conversation), context.index)
     with _lock:
         return _turn
+
+
+def conversation_key():
+    """The live turn's conversation scope, or None outside a live turn. A
+    question code asks ("How long does it take?") is kept under this key, so
+    the answer in one conversation never completes another's (review, Nov 30 2026)."""
+    context = _turn_context.get()
+    return context.scope if context is not None else None
 
 
 def words_for_turn():

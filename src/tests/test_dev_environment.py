@@ -315,3 +315,26 @@ def test_real_loopback_api_lifecycle(db):
             assert reply.status_code == 200 and CHAT in reply.text
     except LoopbackUnavailable:
         pytest.skip("Runner denies designated loopback binds")
+
+
+def _unlinked_stat(monkeypatch):
+    import stat as stat_mod
+    import dev_guards
+    fake = os.stat_result((stat_mod.S_IFREG | 0o600, 1, 1, 0, os.getuid(), 0, 0, 0, 0, 0))
+    monkeypatch.setattr(dev_guards.os, "stat", lambda *a, **k: fake)
+    return dev_guards
+
+
+def test_guard_treats_a_sidecar_mid_unlink_as_gone(monkeypatch):
+    # SQLite unlinks -shm/-wal/-journal when the last connection closes; a stat
+    # that lands mid unlink sees link count 0. That is not an unsafe file.
+    dev_guards = _unlinked_stat(monkeypatch)
+    for suffix in ("-wal", "-shm", "-journal"):
+        dev_guards.inspect_file(None, "miles.db" + suffix)
+
+
+def test_guard_still_refuses_unlinked_non_sidecar_files(monkeypatch):
+    dev_guards = _unlinked_stat(monkeypatch)
+    for name in ("miles.db", "runtime.lock", "credentials.json"):
+        with pytest.raises(BoundaryError):
+            dev_guards.inspect_file(None, name)

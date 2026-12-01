@@ -613,11 +613,11 @@ changes one's sets, reps, rep range, weight, seconds or rest. Asked for after
 Nov 3 2026, when Nova said "Let me update Lower Strength" with no tool behind
 it and then admitted she could not.
 
-- **Asked, then done.** It stages the change through `pending_action` and
+- **Asked, then done (until Nov 30 2026; now a card, below).** It stages the change through `pending_action` and
   returns a question built in code ("In Lower Strength, swap Handstand Push Up
   Negative for Pike Pushup, 2 sets: 3 reps, 4 reps, resting 1 minute 30
   seconds?"). Only a yes on the next turn runs it.
-- **Read fresh on the yes.** The routine is fetched again and the same change
+- **Read fresh on the yes (now on the tap, below).** The routine is fetched again and the same change
   applied to that copy, so an edit he made in the app meanwhile survives and
   several changes confirmed together build on each other. Backed up to
   `data/hevy_backups/edit_*` before every write; only the named exercise
@@ -631,6 +631,16 @@ it and then admitted she could not.
 - Every Done tells him to refresh routines in the Hevy app, since its stale
   copy can write the old routine back when he saves a workout (Oct 2 2026).
   Logged workouts are never edited.
+
+**Since Nov 30 2026 (piece C, migration 056) the spoken yes is gone.**
+`edit_routine` makes a `hevy_routine_edit` card in Nova with the full before
+and after and replies "I've put the change in Nova for you to approve."
+Several edits in one turn join one card. `hevy_cards.py` applies it after his
+tap: read fresh, refused on any change since the proposal, backed up (mode
+600, 90 days), written with only the card's change, read back, and put back
+from the backup on a mismatch. The miles-hevy timer no longer raises weights
+by itself; the progression coach (`hevy_coach.py`) only makes cards. Nothing
+writes to Hevy except an approved card.
 
 The prompt now also forbids saying a change is being made unless a tool call
 in that turn makes it.

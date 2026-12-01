@@ -1,0 +1,43 @@
+# The run list for docs/work/looser-wording-contract.md (Large phase, $0.50).
+# 17 cases, 25 turns, text only, no reruns. Estimate at the default rate:
+# 25 turns x 2.3 calls x $0.0075 = $0.43125, planned as $0.44, which is what the
+# phase has left for one run once the smoke hold ($0.06) is set aside.
+# Nothing here approves a run: the owner approves the plan hash and estimate that
+#   scripts/accept --plan --contract docs/work/looser-wording-contract.md --commit <sha> --cases acceptance/looser-wording-cases.txt
+# prints.
+
+# The three smoke cases (3 turns).
+relaxed-add-to-my-list
+did-i-add-eggs
+what-chapter-am-i-on
+
+# Several items in one request (2 turns).
+a3-add-two-tasks
+a3-three-items-to-grocery
+
+# After a list add: "also", and a bare add (4 turns).
+a3-also-add-follows-the-list
+a3-bare-add-after-a-grocery-add
+
+# References, "cancel that" and the new remove verbs (11 turns).
+a3-cancel-that-undoes-the-add
+a3-take-it-off-after-an-add
+a3-move-it-to-tomorrow
+a3-the-second-one-after-the-list
+a3-take-off-two-for-good
+a3-cancel-that-then-the-second-one
+
+# Beside piece A (2 turns).
+a3-pause-it-for-two-days
+
+# The no false "Done" guard (3 turns).
+a3-partial-batch-says-what-ran
+a3-nothing-to-point-at
+lead-in-claim-after-a-real-change
+
+# Written as scenarios but not run, to stay inside the phase:
+#   a3-two-readings-ask-once      3 turns, covered offline (dropped when the contract was written)
+#   a3-leading-clause-daily-add   1 turn, the lower risk case dropped to make room for
+#                                 a3-bare-add-after-a-grocery-add; a plain code path, covered offline
+# If the phase has already spent anything, drop a3-take-off-two-for-good as well
+# (16 cases, 24 turns, $0.42): its new verb and its batch are both in other cases.

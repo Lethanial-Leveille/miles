@@ -30,13 +30,16 @@ from datetime import date, timedelta
 import bible
 import database
 import media_links
+import metrics
+import pauses
+import schedules
 import task_changes
 import task_matching
 import task_scheduling
 
-KINDS = ("proverbs", "bible", "book", "series", "simple", "passive")
+KINDS = ("proverbs", "bible", "book", "series", "simple", "passive", "metric")
 # Kinds whose logic is built in: their title cannot be swapped for another show.
-BUILT_IN = ("proverbs", "bible", "book", "passive")
+BUILT_IN = ("proverbs", "bible", "book", "passive", "metric")
 
 SHORT_PAGES = 12
 UNKNOWN_MAX_CHAPTER = 200
@@ -206,6 +209,8 @@ def current_title(conn, track, role="main", day=None):
         return _series_title(track)
     if kind == "simple":
         return track["title"]
+    if kind == "metric":
+        return metrics.title(conn, track, day or _today())
     return None
 
 
@@ -227,6 +232,8 @@ def _current_assignment(conn, track, role, day, feeds=None):
                                   _content_token(conn, track, _series_title(track), feeds))
     if kind == "simple":
         return f"simple:{track['id']}:{_content_token(conn, track, track['title'], feeds)}"
+    if kind == "metric":
+        return f"metric:{track['id']}:{day}"
     return None
 
 
@@ -277,6 +284,8 @@ def _logged_assignment(track, entry):
         return f"bible:c{entry['season']}:{book}:{entry['item']}"
     if kind == "book":
         return f"book:{entry['book_id']}:ch{entry['item']}"
+    if kind == "metric":
+        return f"metric:{track['id']}:{entry['day']}"
     token = _logged_token(entry)
     if kind == "series":
         return _series_assignment(track, entry["item"], entry["season"], token)
@@ -356,6 +365,9 @@ def link_for(task, day):
         track = _task_track(conn, task)
         if track is None:
             return None
+        if track["kind"] in ("proverbs", "bible"):
+            # Links come from the assignment, never from the title (A4).
+            return bible.link_for_assignment(assignment_in(conn, task, day))
         if track["kind"] == "book":
             book = reading_book(conn)
             app = book["app"] if book else None
@@ -722,7 +734,8 @@ def reverse_completion(conn, change, task, day):
     try:
         for _row, records in found:
             for record in records:
-                if task_changes.snapshot(conn, record["table"], record["key"]) != record["after"]:
+                current = task_changes.snapshot(conn, record["table"], record["key"])
+                if not task_changes._still_after(conn, record["table"], current, record["after"]):
                     raise _Conflict
             task_changes._reverse(conn, records)
     except (_Conflict, sqlite3.IntegrityError):
@@ -930,6 +943,8 @@ def remove_track(track_id):
         for task in _track_tasks(conn, track_id):
             change.track("tasks", {"id": task["id"]})
             conn.execute("UPDATE tasks SET archived_at = ? WHERE id = ?", (stamp, task["id"]))
+        # Removing a paused track ends its pause, in this same change.
+        pauses.end_for_archived(conn, change, "track", track_id)
         _commit(change)
         return f"Removed the {track['name']} track. Its history is kept."
 
@@ -944,10 +959,34 @@ def set_weekdays(track_id, weekdays, *, summary=None):
             _refuse("That track is no longer active.")
         words = task_scheduling.repeat_words(database.weekdays_list(stored))
         change = _change(conn, "task_repeat", summary or f"making the {track['name']} track repeat {words}")
-        _set_state(conn, change, track, weekdays=stored)
+        # Days chosen the 052 way clear any stored schedule: it would win.
+        _set_state(conn, change, track, weekdays=stored, schedule=None)
         for task in _track_tasks(conn, track_id):
             change.track("tasks", {"id": task["id"]})
-            conn.execute("UPDATE tasks SET weekdays = ? WHERE id = ?", (stored, task["id"]))
+            conn.execute("UPDATE tasks SET weekdays = ?, schedule = NULL WHERE id = ?", (stored, task["id"]))
+        return _commit(change)
+
+
+def set_schedule(track_id, schedule, *, summary=None):
+    """The one writer of a track's flexible schedule (migration 054): the
+    track's and its tasks' schedule, with the 052 weekdays beside it, in one
+    transaction. Returns the change id."""
+    try:
+        clean = schedules.validate(schedule)
+    except schedules.ScheduleError as exc:
+        _refuse(str(exc))
+    stored = json.dumps(clean, sort_keys=True, separators=(",", ":"))
+    legacy = schedules.legacy_weekdays(clean)
+    with _writer() as conn:
+        track = get_track(conn, track_id)
+        if track is None or track["archived_at"] is not None:
+            _refuse("That track is no longer active.")
+        words = schedules.label({"schedule": stored}).lower()
+        change = _change(conn, "task_repeat", summary or f"making the {track['name']} track repeat: {words}")
+        _set_state(conn, change, track, weekdays=legacy, schedule=stored)
+        for task in _track_tasks(conn, track_id):
+            change.track("tasks", {"id": task["id"]})
+            conn.execute("UPDATE tasks SET weekdays = ?, schedule = ? WHERE id = ?", (legacy, stored, task["id"]))
         return _commit(change)
 
 
@@ -1512,27 +1551,63 @@ def describe(what, name=None):
 # ── Creating the built in tracks (the seed script, and tests) ──
 
 def insert_track(conn, change, *, kind, name, title, weekdays=None, state=None, item=None, season=None,
-                 item_label=None, link=None, link_kind=None, follow=None, roles=("main",)):
+                 item_label=None, link=None, link_kind=None, follow=None, roles=("main",), category=None):
     """Insert a track and its tasks on the caller's transaction and change.
     roles names the tasks it owns: none for a passive track, ("main",
-    "overview") for the Bible. Returns the track id."""
+    "overview") for the Bible. category (migration 054) is kept on the track
+    and its tasks; a metric track is "other". Returns the track id."""
     stored_days = database.weekdays_text(weekdays)
+    # category is a 054 column: named only when set, so a v1 seed still runs
+    # on a 053 database (review, Nov 30 2026).
+    extra = {"category": category} if category is not None else {}
+    track_columns = {"name": name, "kind": kind, "title": title, "item_label": item_label, "season": season,
+                     "item": item, "weekdays": stored_days,
+                     "state": json.dumps(state, sort_keys=True) if state is not None else None,
+                     "created_at": _now().isoformat(), "link": link, "link_kind": link_kind, "follow": follow,
+                     **extra}
     cursor = conn.execute(
-        "INSERT INTO tracks (name, kind, title, item_label, season, item, weekdays, state, created_at, link, "
-        "link_kind, follow) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (name, kind, title, item_label, season, item, stored_days,
-         json.dumps(state, sort_keys=True) if state is not None else None, _now().isoformat(), link, link_kind,
-         follow))
+        f"INSERT INTO tracks ({', '.join(track_columns)}) VALUES ({', '.join('?' for _ in track_columns)})",
+        list(track_columns.values()))
     track_id = cursor.lastrowid
     change.inserted("tracks", {"id": track_id})
     track = get_track(conn, track_id)
     for role in roles:
         text = current_title(conn, track, role, _today()) or title
+        task_columns = {"text": text, "recurrence": "daily", "created_at": _now().isoformat(),
+                        "weekdays": stored_days, "track_id": track_id, "track_role": role, **extra}
         task = conn.execute(
-            "INSERT INTO tasks (text, recurrence, created_at, weekdays, track_id, track_role) "
-            "VALUES (?, 'daily', ?, ?, ?, ?)", (text, _now().isoformat(), stored_days, track_id, role))
+            f"INSERT INTO tasks ({', '.join(task_columns)}) VALUES ({', '.join('?' for _ in task_columns)})",
+            list(task_columns.values()))
         change.inserted("tasks", {"id": task.lastrowid})
     return track_id
+
+
+def insert_steps(conn, change, *, name, target, weekdays=None):
+    """The steps track (Amendment 1): a metric track fed by Oura, daily,
+    category other, with its step target in state. The target is checked."""
+    if not metrics.MIN_TARGET <= target <= metrics.MAX_TARGET:
+        raise ValueError("The step target is out of range")
+    return insert_track(conn, change, kind="metric", name=name, title="Steps", weekdays=weekdays,
+                        state={"source": metrics.SOURCE, "target": target}, category="other")
+
+
+def set_target(track_id, target):
+    """"Set my step goal to N": the one writer of a metric track's target,
+    undoable. Refuses, writing nothing, a target outside 1,000 to 50,000."""
+    if not isinstance(target, int) or not metrics.MIN_TARGET <= target <= metrics.MAX_TARGET:
+        _refuse(f"The step goal has to be between {metrics.words(metrics.MIN_TARGET)} and "
+                f"{metrics.words(metrics.MAX_TARGET)}.", "range")
+    with _writer() as conn:
+        track = get_track(conn, track_id)
+        if track is None or track["archived_at"] is not None or track["kind"] != "metric":
+            _refuse("That isn't a steps track.")
+        if metrics.target_of(track) == target:
+            _refuse(f"Your step goal is already {metrics.words(target)}.", "same")
+        change = _change(conn, "steps_goal", f"setting your step goal to {metrics.words(target)}")
+        state = dict(track["state"], target=target)
+        _set_state(conn, change, track, state=state)
+        _commit(change)
+    return f"Your step goal is now {metrics.words(target)}."
 
 
 def insert_bible(conn, change, *, name, weekdays=None, opening=(), rng=None):

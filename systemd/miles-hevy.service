@@ -1,5 +1,5 @@
 [Unit]
-Description=M.I.L.E.S. Hevy progression: raise the weights a workout earned
+Description=M.I.L.E.S. Hevy coach: suggestion cards from new workouts, no Hevy writes
 After=network-online.target
 Wants=network-online.target
 

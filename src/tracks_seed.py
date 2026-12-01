@@ -22,6 +22,14 @@ Safety:
   field.
 - The seed is not a change he made, so it is not in the undo log: "undo"
   can never take back the whole seed.
+
+Seed v2 (src/seed_v2.py) extends the same file format and the same
+transaction: schedule, category and intensity on items (filled in on existing
+ones, never overwritten), steps, a weekly review task, pauses, the weekly
+layout, lift overrides, the saved record for resuming Skill A (built from a
+Hevy backup file) and memories with their own category. --key names the run.
+The format is in docs/work/pause-schedules-coach-contract.md, "Build notes for
+seed v2".
 """
 
 import argparse
@@ -34,7 +42,7 @@ from contextlib import closing
 import bible
 import database
 import media_links
-import task_scheduling
+import seed_v2
 import tracks
 
 PAUSED = "paused"
@@ -129,8 +137,20 @@ def validate(seed):
         _need_title(task.get("title"), f"tasks[{index}].title")
         _weekdays(task.get("weekdays"), f"tasks[{index}].weekdays")
     for index, memory in enumerate(seed.get("memories") or []):
-        if not isinstance(memory, str) or _placeholder(memory) or memory.strip() == "text":
+        text, category = _memory(memory)
+        if not isinstance(text, str) or _placeholder(text) or text.strip() == "text":
             raise SeedRefused(f"Refused: memories[{index}] is empty or a placeholder.")
+        if not isinstance(category, str) or _placeholder(category):
+            raise SeedRefused(f"Refused: memories[{index}].category is empty or a placeholder.")
+    seed_v2.validate(seed)
+
+
+def _memory(entry):
+    """(text, category) of a memory: a plain string is a reading memory (v1),
+    an object may carry its own category (v2)."""
+    if isinstance(entry, dict):
+        return entry.get("text"), entry.get("category", "reading")
+    return entry, "reading"
 
 
 def check_links(seed):
@@ -160,12 +180,17 @@ def _track_exists(conn, kind, name):
     return _exists(conn, "SELECT 1 FROM tracks WHERE kind = ? AND lower(name) = lower(?)", kind, name)
 
 
-def _write(conn, seed, links, report):
+def _write(conn, seed, links, report, backups=None):
     change = _NoChange()
     today = database.task_day(database.task_clock())
+    report.setdefault("fields", [])
 
     def note(what, title, added):
         report["added" if added else "skipped"].append(f"{what}: {title}")
+
+    def track_note(kind, spec, added):
+        note("track", spec["name"], added)
+        seed_v2.track_fields(conn, kind, spec["name"], spec, report, today, added)
 
     categories = {}
     for name in seed.get("categories") or []:
@@ -187,7 +212,7 @@ def _write(conn, seed, links, report):
         if added:
             tracks.insert_track(conn, change, kind="proverbs", name=spec["name"], title="Proverbs",
                                 weekdays=_weekdays(spec.get("weekdays"), "proverbs.weekdays"))
-        note("track", spec["name"], added)
+        track_note("proverbs", spec, added)
     if seed.get("bible") is not None:
         spec = seed["bible"]
         added = not _track_exists(conn, "bible", spec["name"])
@@ -196,7 +221,7 @@ def _write(conn, seed, links, report):
                 raise SeedRefused("Refused: a Bible order is already stored.")
             tracks.insert_bible(conn, change, name=spec["name"], opening=spec.get("opening") or [],
                                 weekdays=_weekdays(spec.get("weekdays"), "bible.weekdays"))
-        note("track", spec["name"], added)
+        track_note("bible", spec, added)
 
     position = 0
     for book in seed.get("books") or []:
@@ -219,7 +244,7 @@ def _write(conn, seed, links, report):
         if added:
             tracks.insert_track(conn, change, kind="book", name=spec["name"], title="Main book",
                                 weekdays=_weekdays(spec.get("weekdays"), "book_track.weekdays"))
-        note("track", spec["name"], added)
+        track_note("book", spec, added)
     if seed.get("passive_track") is not None:
         spec = seed["passive_track"]
         added = not _track_exists(conn, "passive", spec["name"])
@@ -229,7 +254,7 @@ def _write(conn, seed, links, report):
 
     for index, slot in enumerate(seed.get("slots") or []):
         if _track_exists(conn, slot["kind"], slot["name"]):
-            note("track", slot["name"], False)
+            track_note(slot["kind"], slot, False)
             continue
         url, kind = links.get(index, (None, None))
         tracks.insert_track(conn, change, kind=slot["kind"], name=slot["name"].strip(), title=slot["title"].strip(),
@@ -237,28 +262,24 @@ def _write(conn, seed, links, report):
                             item=slot.get("item"), season=slot.get("season"),
                             item_label=slot.get("item_label") if slot.get("item") is not None else None,
                             link=url, link_kind=kind, follow=slot.get("follow"))
-        note("track", slot["name"], True)
+        track_note(slot["kind"], slot, True)
 
     existing = [row[0] for row in conn.execute("SELECT text FROM tasks WHERE track_id IS NULL")]
     for task in seed.get("tasks") or []:
-        if any(task_scheduling.same_title(task["title"], text) for text in existing):
-            note("task", task["title"], False)
-            continue
-        weekdays = database.weekdays_text(_weekdays(task.get("weekdays"), "tasks.weekdays"))
-        conn.execute("INSERT INTO tasks (text, recurrence, created_at, weekdays) VALUES (?, 'daily', ?, ?)",
-                     (task["title"].strip(), database.task_clock().isoformat(), weekdays))
-        existing.append(task["title"])
-        note("task", task["title"], True)
+        seed_v2.write_task(conn, task, existing, report, "task", today)
+
+    seed_v2.write(conn, seed, backups or {}, report, today)
 
     added = skipped = 0
     for memory in seed.get("memories") or []:
-        if _exists(conn, "SELECT 1 FROM memories WHERE content = ?", memory):
+        text, category = _memory(memory)
+        if _exists(conn, "SELECT 1 FROM memories WHERE content = ?", text):
             skipped += 1
             continue
         # The existing pending path's row: he approves it in Nova Memories.
         conn.execute("INSERT INTO memories (content, category, source, created_at, volatile, confidence, status) "
-                     "VALUES (?, 'reading', 'implicit', ?, 0, 'high', 'pending')",
-                     (memory, database.task_clock().isoformat()))
+                     "VALUES (?, ?, 'implicit', ?, 0, 'high', 'pending')",
+                     (text, category, database.task_clock().isoformat()))
         added += 1
     report["memories"] = (added, skipped)
 
@@ -268,6 +289,8 @@ def _print(report, out):
         print(f"Added {line}", file=out)
     for line in report["skipped"]:
         print(f"Skipped {line} (already there)", file=out)
+    for line in report.get("fields", []):
+        print(f"Field {line}", file=out)
     added, skipped = report.get("memories", (0, 0))
     print(f"Reading memories: {added} added as pending, {skipped} already there.", file=out)
 
@@ -276,18 +299,28 @@ _REQUIRED_TABLES = ("seed_runs", "tracks", "books", "book_chapters", "book_categ
                     "bible_order", "memories", "tasks")
 
 
-def _schema_ready():
+def _schema_ready(v2=False):
     """Whether the database already has the tables the seed writes, checked
-    read only: the seed never migrates (the deploy runs migrations separately)."""
+    read only: the seed never migrates (the deploy runs migrations separately).
+    v2 also needs the 054 and 056 tables and the schedule, category and
+    intensity columns."""
     if not os.path.exists(database.DB_PATH):
         return False
     with closing(sqlite3.connect(database.DB_PATH)) as conn:
         conn.execute("PRAGMA query_only = ON")
         have = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    return all(table in have for table in _REQUIRED_TABLES)
+        if not all(table in have for table in _REQUIRED_TABLES):
+            return False
+        if v2:
+            if not all(table in have for table in seed_v2.REQUIRED["tables"]):
+                return False
+            for table, column in seed_v2.REQUIRED["columns"]:
+                if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    return False
+    return True
 
 
-def seed_file(path, dry_run=False, out=sys.stdout):
+def seed_file(path, dry_run=False, out=sys.stdout, key=None):
     """Run the seed. Returns 0 on success (or already seeded), 1 when refused.
     It changes the database only inside its own transaction: it validates the
     input and the schema first, and never runs a migration. The input is read
@@ -298,7 +331,17 @@ def seed_file(path, dry_run=False, out=sys.stdout):
     except (OSError, ValueError):
         print("Refused: the seed file could not be read as JSON.", file=out)
         return 1
-    if not _schema_ready():
+    if key is not None and isinstance(seed, dict):
+        if seed.get("seed") is None:
+            seed["seed"] = key
+        elif seed["seed"] != key:
+            print("Refused: the file's \"seed\" name is not the --key given. Nothing was written.", file=out)
+            return 1
+    try:
+        v2 = isinstance(seed, dict) and seed_v2.uses_v2(seed)
+    except (AttributeError, TypeError):
+        v2 = False                    # validate names the malformed field below
+    if not _schema_ready(v2):
         print("Refused: the database has not been migrated to the tracks schema. Run the migrations "
               "first. Nothing was written.", file=out)
         return 1
@@ -310,16 +353,17 @@ def seed_file(path, dry_run=False, out=sys.stdout):
             print(f"Already seeded on {ran[0][:10]}", file=out)
             return 0
         links = check_links(seed)
-        report = {"added": [], "skipped": []}
+        backups = seed_v2.check_backups(seed)
+        report = {"added": [], "skipped": [], "fields": []}
         with closing(sqlite3.connect(database.DB_PATH)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             try:
                 if conn.execute("SELECT 1 FROM seed_runs WHERE name = ?", (seed["seed"],)).fetchone():
                     raise SeedRefused("Refused: another run just seeded it.")
-                _write(conn, seed, links, report)
+                _write(conn, seed, links, report, backups)
                 summary = {"added": len(report["added"]), "skipped": len(report["skipped"]),
-                           "memories": list(report["memories"])}
+                           "fields": len(report["fields"]), "memories": list(report["memories"])}
                 conn.execute("INSERT INTO seed_runs (name, at, report) VALUES (?, ?, ?)",
                              (seed["seed"], database.task_clock().isoformat(), json.dumps(summary)))
                 if dry_run:
@@ -352,7 +396,10 @@ def pause(out=sys.stdout):
             return 1
         stamp = database.task_clock().isoformat()
         ids = [row[0] for row in conn.execute(
-            "SELECT id FROM tasks WHERE archived_at IS NULL AND (track_id IS NOT NULL OR weekdays IS NOT NULL) "
+            # Old code cannot read a stored schedule (every n days and n times a
+            # week show nowhere on it), so every task with one goes too (054).
+            "SELECT id FROM tasks WHERE archived_at IS NULL AND "
+            "(track_id IS NOT NULL OR weekdays IS NOT NULL OR schedule IS NOT NULL) "
             "ORDER BY id")]
         conn.executemany("UPDATE tasks SET archived_at = ? WHERE id = ?", [(stamp, i) for i in ids])
         conn.execute("INSERT INTO seed_runs (name, at, report) VALUES (?, ?, ?)",
@@ -385,10 +432,11 @@ def main(argv=None, out=None):
     group.add_argument("--file", help="the private seed JSON")
     group.add_argument("--pause", action="store_true")
     group.add_argument("--resume", action="store_true")
+    parser.add_argument("--key", help="the seed's name (tracks_v2); it must match the file's \"seed\" if it has one")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.pause:
         return pause(out)
     if args.resume:
         return resume(out)
-    return seed_file(args.file, dry_run=args.dry_run, out=out)
+    return seed_file(args.file, dry_run=args.dry_run, out=out, key=args.key)

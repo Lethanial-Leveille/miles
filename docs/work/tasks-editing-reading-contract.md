@@ -150,6 +150,9 @@ read" (read list), "add a new track for X" / "add a track" (track add), then
 | "what's on my list" | Read only: today's tasks, track titles resolved, recurring ones marked. |
 
 Two changes in one message stay refused with the existing "one at a time" reply.
+(Amended Nov 30 2026 by [looser-wording-contract.md](looser-wording-contract.md):
+several items of the same action in one message are allowed, and a list add or
+check off can be undone. Two different actions stay refused.)
 
 ## Change log and undo
 

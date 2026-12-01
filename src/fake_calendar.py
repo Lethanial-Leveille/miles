@@ -2,6 +2,7 @@
 with the fields the review reads, and a record of every write and every read
 of one event. Nothing here touches Google."""
 
+import copy
 import datetime
 from types import SimpleNamespace
 
@@ -21,12 +22,16 @@ def http_error(status):
 
 
 class _Exec:
-    def __init__(self, value=None, error=None):
-        self.value, self.error = value, error
+    def __init__(self, value=None, error=None, apply=None):
+        self.value, self.error, self.apply = value, error, apply
+        # As googleapiclient's HttpRequest: a caller may add If-Match here.
+        self.headers = {}
 
     def execute(self):
         if self.error:
             raise self.error
+        if self.apply is not None:
+            return self.apply(self.headers)
         return self.value
 
 
@@ -58,6 +63,16 @@ class FakeCalendar:
         self.inserts = []         # (calendar id, body) of every insert
         self.gets = []
         self._n = 0
+        # Each event's version, as Google's etag: changed by every write here
+        # and by touch() (a change made elsewhere, such as Evallo's sync).
+        self.versions = {}
+
+    def etag(self, calendar_id, event_id):
+        return f'"v{self.versions.get((calendar_id, event_id), 0)}"'
+
+    def touch(self, calendar_id, event_id):
+        key = (calendar_id, event_id)
+        self.versions[key] = self.versions.get(key, 0) + 1
 
     # building the calendar
     def add(self, calendar_id, event_id, title, start, end, **extra):
@@ -105,7 +120,10 @@ class FakeCalendar:
         def get(calendarId, eventId):
             fake.gets.append((calendarId, eventId))
             event = fake.events.get(calendarId, {}).get(eventId)
-            return _Exec(event, None if event else http_error(404))
+            if event is None:
+                return _Exec(None, http_error(404))
+            # A copy, as Google's answer is: a later change does not reach it.
+            return _Exec({**copy.deepcopy(event), "etag": fake.etag(calendarId, eventId)})
 
         def insert(calendarId, body):
             fake._n += 1
@@ -115,15 +133,30 @@ class FakeCalendar:
             fake.events[calendarId][event_id] = {"id": event_id, **body}
             return _Exec({"id": event_id})
 
+        def _precondition(calendarId, eventId, headers):
+            # Google answers 412 when If-Match names an older version.
+            wanted = headers.get("If-Match")
+            if wanted is not None and wanted != fake.etag(calendarId, eventId):
+                fake.writes.append(("refused_412", calendarId, eventId))
+                raise http_error(412)
+
         def patch(calendarId, eventId, body):
-            fake.writes.append(("patch", calendarId, eventId))
-            fake.events[calendarId][eventId].update(body)
-            return _Exec({})
+            def apply(headers):
+                _precondition(calendarId, eventId, headers)
+                fake.writes.append(("patch", calendarId, eventId))
+                fake.events[calendarId][eventId].update(body)
+                fake.touch(calendarId, eventId)
+                return {}
+            return _Exec(apply=apply)
 
         def delete(calendarId, eventId):
-            fake.writes.append(("delete", calendarId, eventId))
-            fake.events[calendarId].pop(eventId, None)
-            return _Exec("")
+            def apply(headers):
+                _precondition(calendarId, eventId, headers)
+                fake.writes.append(("delete", calendarId, eventId))
+                fake.events[calendarId].pop(eventId, None)
+                fake.touch(calendarId, eventId)
+                return ""
+            return _Exec(apply=apply)
 
         return SimpleNamespace(list=list_, get=get, insert=insert, patch=patch, delete=delete)
 

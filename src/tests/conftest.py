@@ -23,6 +23,17 @@ def no_real_google(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def placement_runs_inline(monkeypatch):
+    """Calendar placement (piece B) runs its reconcile on a background thread in
+    the app. A test never leaves one running into the next test's database:
+    a requested run happens at once, in the test, and its seams stay joined."""
+    import placement
+
+    monkeypatch.setattr(placement, "RUNNER", lambda fn: fn())
+    placement.register()
+
+
+@pytest.fixture(autouse=True)
 def quiet_evallo_filter(monkeypatch, request):
     """Calendar tests that never set up a database should neither read one nor
     hear the Evallo "not verified" line. Their state is filter off, outcome
@@ -59,6 +70,16 @@ def forget_last_exchange():
     brain._last_exchange.clear()
     yield
     brain._last_exchange.clear()
+
+
+@pytest.fixture(autouse=True)
+def forget_looser_memory():
+    """The referent memory and any staged question are process memory; no test inherits another's."""
+    import looser
+
+    looser.forget()
+    yield
+    looser.forget()
 
 
 @pytest.fixture(autouse=True)

@@ -1250,3 +1250,16 @@ CLASS_TITLES = ["DSA",
 # are tutoring, not his exams: "Test Prep" has the word test in it.
 EXAM_WORDS = ["exam", "test", "midterm", "final", "quiz", "oa", "assessment"]
 EXAM_EXCLUDE = ["test prep", "tutoring", "group sessions"]
+
+# ── Calendar placement (migration 055, piece B of pause-schedules-coach-contract.md) ──
+# Sleep times, New York wall clock "HH:MM". Placement never puts a block in
+# sleep, nor in the wind down before bed. Oura gives past sleep only, so
+# tonight's comes from here. A bedtime before noon is after midnight. His real
+# times are private: they are set as MILES_BEDTIME and MILES_WAKE_TIME in the
+# Pi's .env, never in this repo. These defaults are generic placeholders.
+PLACEMENT_BEDTIME = os.environ.get("MILES_BEDTIME", "23:00")
+PLACEMENT_WAKE = os.environ.get("MILES_WAKE_TIME", "07:00")
+PLACEMENT_WIND_DOWN_MIN = 60
+# The window a workout or cardio item gets when he gave none. Other kinds have
+# no default and are not placed until he names one.
+PLACEMENT_DEFAULT_WINDOW = ("07:00", "21:00")

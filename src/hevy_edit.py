@@ -1,4 +1,12 @@
-"""Change his Hevy routines by voice, asked first.
+"""Change his Hevy routines by voice, approved in Nova.
+
+Since piece C (Nov 30 2026, docs/work/pause-schedules-coach-contract.md) a
+voice edit is a hevy_routine_edit card, not a spoken yes: edit_routine reads
+the routine, checks and matches the change here, and leaves it in Nova as a
+card with the full before and after. hevy_cards.py applies it after his tap,
+read fresh, compared, backed up, written and read back. The notes below are
+the reasons from Nov 2026, still answered in code (the spoken yes of the
+fourth one is now the tap).
 
 He asked for it on Nov 3 2026, when Nova said "Let me update Lower Strength"
 with no tool behind it and then admitted she could not. Until then routines
@@ -25,8 +33,6 @@ stay in hevy_progress.py; this is only what he asks for.
 """
 
 import copy
-import datetime
-import json
 import os
 import re
 import time
@@ -38,9 +44,6 @@ from runtime_profile import refuse_live
 import hevy_tools
 import pending_action
 from tools import Permission, ToolNotice, tool
-
-_BACKUP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                           "data", "hevy_backups")
 
 # The template list allows 100 a page, where workouts and routines stop at 10.
 _TEMPLATE_PAGE_SIZE = 100
@@ -87,16 +90,9 @@ def _routines():
     return hevy_tools._all_pages("routines", "routines", hevy_tools._NAME_SEARCH_PAGES)
 
 
-def _backup(routine):
-    os.makedirs(_BACKUP_DIR, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
-    path = os.path.join(_BACKUP_DIR, f"edit_{routine['id']}_{stamp}.json")
-    with open(path, "w") as f:
-        json.dump(routine, f, indent=1)
-    return path
-
-
 def _put(routine_id, body):
+    """The one PUT to Hevy in the backend. Only hevy_cards.apply_card calls
+    it, for an approved card (piece C)."""
     refuse_live("Hevy")
     response = requests.put(f"{hevy_tools._API}/routines/{routine_id}",
                             headers={"api-key": os.environ["HEVY_API_KEY"]},
@@ -293,31 +289,6 @@ def put_body(routine, exercises):
                         "exercises": out}}
 
 
-def _run(routine_id, spec, question):
-    """What a yes runs: read the routine again, apply the same change, back up, write."""
-    fresh = next((r for r in _routines() if r["id"] == routine_id), None)
-    if fresh is None:
-        return "Failed, not done: that routine is no longer in Hevy."
-    try:
-        exercises, _ = apply(fresh, spec)
-    except ToolNotice as notice:
-        return f"Failed, not done: {notice}"
-    _backup(fresh)
-    _put(routine_id, put_body(fresh, exercises))
-    return (f"Done: {question[0].lower() + question[1:]}. Tell him to refresh his "
-            f"routines in the Hevy app before his next session, because the app's old "
-            f"copy can undo this when he saves a workout.")
-
-
-def _ask(question):
-    """As calendar_tools._ask: the question is built here and said word for word."""
-    return (f"Nothing has changed yet. Ask Lethanial exactly this, with nothing "
-            f"added before or after: {question} Then end your turn. When he "
-            f"answers, call confirm_pending_action. If you proposed several changes "
-            f"this turn, this question covers all of them; ask only the one from "
-            f"your last result.")
-
-
 def _checked(spec):
     """Refuse numbers that cannot be meant before anything is looked up."""
     if spec.get("sets") is not None and not 1 <= spec["sets"] <= _MAX_SETS:
@@ -345,11 +316,10 @@ def _checked(spec):
         "Change one of Lethanial's saved Hevy routines: swap an exercise for "
         "another, add one, remove one, or adjust one's sets, reps, rep range, "
         "weight, seconds per set or rest. One change per call; call it again for "
-        "each further change he asks for in the same breath. It changes nothing "
-        "by itself: it returns a question, asked for you word for word, and the "
-        "change runs only if he says yes on his next turn, through "
-        "confirm_pending_action. Say nothing before or after calling it, and "
-        "never say a routine was changed until confirm_pending_action says Done. "
+        "each further change he asks for in the same breath; they join one card. "
+        "It changes nothing in Hevy: it puts the change in Nova as a card he "
+        "approves there, and the Pi applies it after his tap. Never say a "
+        "routine was changed. "
         "Exercise names are matched to Hevy's own; if several match, it tells "
         "you to ask which. Use get_routines first if you do not know which "
         "routine or exercise he means. This edits routines only, never a "
@@ -392,7 +362,11 @@ def edit_routine(routine, change, exercise=None, new_exercise=None, sets=None, r
             "rest_seconds": rest_seconds}
     _checked(spec)
 
-    routines = _routines()
+    try:
+        routines = _routines()
+    except Exception as exc:
+        import hevy_cards
+        raise ToolNotice(f"Nothing was changed. {hevy_cards._hevy_words(exc)}") from None
     found = {r["title"]: r for r in routines}
     title = _one(routine, list(found), "routine")
     chosen = found[title]
@@ -422,5 +396,69 @@ def edit_routine(routine, change, exercise=None, new_exercise=None, sets=None, r
                     new_type=by_title[new_title]["type"])
 
     _, question = apply(chosen, spec)
-    routine_id = chosen["id"]
-    return _ask(pending_action.propose(question, lambda: _run(routine_id, spec, question)))
+    return _card(chosen, spec, question)
+
+
+# ── The card (piece C, migration 056) ──
+#
+# Since Nov 30 2026 a voice edit is not run on a spoken yes. It becomes a
+# hevy_routine_edit card he approves in Nova, applied by hevy_cards.py with
+# the drift check, the backup and the read back. Several edits said in one
+# turn join one card (a batch edit makes one card), split per routine only
+# when the card would be too long to show whole.
+
+SAID = ("Nothing has changed in Hevy yet: the change is waiting in Nova for his approval. "
+        "Tell him exactly this, with nothing added: I've put the change in Nova for you to approve.")
+
+# The card this turn made, so a second edit in the same turn joins it.
+_BATCH = {"turn": None, "approval_id": None}
+
+
+def _summary(questions):
+    return ". ".join(q.rstrip("?. ") for q in questions) + "."
+
+
+def _card(chosen, spec, question):
+    import approvals
+    import hevy_cards
+    turn = pending_action.current_turn()
+    op = {"type": "edit", "spec": spec}
+    if _BATCH["turn"] == turn and _BATCH["approval_id"] is not None:
+        row = approvals.raw(_BATCH["approval_id"])
+        if row is not None and row["status"] == "pending":
+            payload = row["payload"]
+            entries = [(r["snapshot"], list(r["ops"])) for r in payload.get("routines", [])]
+            same_routine = False
+            for i, (snapshot, ops) in enumerate(entries):
+                if snapshot["id"] == chosen["id"]:
+                    hevy_cards.apply_ops(snapshot, ops + [op])    # a ToolNotice refuses it
+                    entries[i] = (snapshot, ops + [op])
+                    same_routine = True
+                    break
+            else:
+                entries.append((chosen, [op]))
+            questions = payload.get("questions", []) + [question]
+            summary = _summary(questions)
+            detail, merged = hevy_cards.build("edit", summary, entries, extra={"questions": questions})
+            if len(detail) <= approvals.MAX_DETAIL_CHARS:
+                # A new card replaces the first, which expires: an Approve sent
+                # from a phone still showing the first version applies nothing,
+                # so a tap never applies an edit he did not see (review, Nov 30 2026).
+                new = approvals.supersede_card(row["id"], summary, detail, merged)
+                if new is not None:
+                    _BATCH.update(turn=turn, approval_id=new["id"])
+                    hevy_cards._push(new)
+                    return SAID
+            elif same_routine:
+                raise ToolNotice("Nothing was changed. That change is too long to show whole on one "
+                                 "card. Ask him to make it in two steps.")
+            # Too long together: this routine gets a card of its own.
+    try:
+        rows = hevy_cards.propose("edit", _summary([question]), [(chosen, [op])], hevy_cards.ASKED_TTL,
+                                  extra={"questions": [question]})
+    except hevy_cards.CardTooLarge as exc:
+        raise ToolNotice(str(exc)) from None
+    if not rows:
+        raise ToolNotice(f"{chosen['title']} is already like that. Nothing was changed.")
+    _BATCH.update(turn=turn, approval_id=rows[0]["id"])
+    return SAID

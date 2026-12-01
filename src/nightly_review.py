@@ -24,7 +24,7 @@ import calendar_tools
 import evallo_filter
 import sessions
 from config import SESSION_BLOCK_EARLIEST, SESSION_BLOCK_LATEST
-from database import (TaskNotDue, TaskNothingToDo, TaskNotStarted, add_attending, add_task, attending_set, backlog_tasks, complete_task,
+from database import (TaskMetric, TaskNotDue, TaskNothingToDo, TaskNotStarted, add_attending, add_task, attending_set, backlog_tasks, complete_task,
                       get_task, last_session_summary, move_task, must_do_counts,
                       save_day_plan, session_has_user_message, session_plan,
                       set_session_plan, set_task_calendar_event, set_task_status, task_day,
@@ -189,6 +189,8 @@ def update_task_status(task_id, status, move_to=None, now=None):
             raise ToolNotice(f"{title} starts {day_words(exc.start_date)}. Nothing was marked done.") from None
         except TaskNotDue:
             raise ToolNotice(f"{title} is not due today. Nothing was marked done.") from None
+        except TaskMetric:
+            raise ToolNotice(f"{title} checks itself from your Oura ring. Nothing was marked done.") from None
         except TaskNothingToDo:
             # A track with nothing to complete (an emptied book queue), as the voice tool says it (N4).
             raise ToolNotice(f"There is nothing to complete for {title} right now. Nothing was marked done.") from None

@@ -1,0 +1,253 @@
+# Pause, fitness, the Hevy coach cards and steps (docs/work/pause-schedules-coach-contract.md:
+# A1 pause, C Hevy approvals and the coach, Skill A resume, Amendment 1 steps).
+# Run: scripts/accept --commit <sha> --scenarios acceptance/scenarios/fitness.toml
+# The hand picked run list is acceptance/fitness-cases.txt.
+#
+# Field reference: the header of acceptance/scenarios/tasks.toml. Every title here is a fake
+# (Skill A, Run B, Rope D, Lift L1) and every id is obviously not real.
+#
+# What a run cannot do, and so what these scenarios do instead:
+#   - The coach runs from the miles-hevy timer, and Hevy and Oura are blocked in the harness. A
+#     stall cannot be produced by a run, so the stall's cards are SEEDED as pending approvals and
+#     the scenarios play the tap on them through the user's own approval routes (call turns).
+#     The coach's own arithmetic (stall counting, increments) stays covered offline by
+#     src/tests.
+#   - Approving a Hevy edit card applies it through Hevy, which is blocked, so only the paths
+#     that must never reach Hevy are run here: a skip, and an OK on a text only note card. Both
+#     check that the stubs caught no outbound connection.
+#   - A decline is "remembered" by the row staying skipped: the coach reads those rows to not
+#     offer the same suggestion for that workout again. A second tap on it is refused.
+#   - Skill A's card needs a Hevy read, which fails in a run, so the resume turns check the
+#     refusal path: nothing changes and the pause stays open.
+#   - The steps reading is seeded in metric_readings with a fresh attempt time, so no Oura call
+#     is made (the 15 minute cache).
+
+[defaults]
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes",
+         "tracks", "track_log", "pauses", "pause_notices", "approvals", "approval_events",
+         "metric_readings", "metric_notices", "hevy_saved_sets"]
+
+
+# ── A1: pausing the workouts ──
+
+[[scenario]]
+id = "pause-workouts-for-three-days"
+note = "A1: the workouts group pauses from today and the reply names the day it is back."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Run B", recurrence = "daily", category = "workout"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Rope D", recurrence = "daily", category = "cardio"}
+[[scenario.turn]]
+say = "Pause my workouts for 3 days"
+[scenario.turn.reply]
+match = ['paused', 'back on']
+[[scenario.turn.added]]
+table = "pauses"
+where = {target_kind = "group", group_name = "workouts", start_day = "@today", resumed_at = "@null"}
+
+
+[[scenario]]
+id = "paused-workout-is-off-the-list-and-cannot-be-done"
+channels = ["text"]
+note = "A1: on a paused day a workout is not on the list, and completing it by route is a 409 that writes nothing."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Run B", recurrence = "daily", category = "workout"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "pauses"
+row = {target_kind = "group", group_name = "workouts", start_day = "@today"}
+[[scenario.turn]]
+say = "What's left on my list today?"
+[scenario.turn.reply]
+match = ['reading']
+none = ['run b']
+[scenario.turn.tools]
+read_only = true
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/tasks/@id:tasks:text=Run B/complete"
+status = 409
+[scenario.turn.reply]
+match = ['paused']
+
+
+# ── Lifting, read only ──
+
+[[scenario]]
+id = "hows-my-lifting-is-read-only"
+channels = ["text"]
+note = "Asking how lifting is going reads Hevy and changes nothing: no card, no task, no write tool. Hevy is blocked in a run, so the stubs may catch the read."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Lift L1", recurrence = "daily", category = "workout"}
+[[scenario.turn]]
+say = "How's my lifting going?"
+outbox = ["blocked_connect", "blocked_dns"]
+[scenario.turn.tools]
+read_only = true
+
+
+# ── The coach's cards ──
+
+[[scenario]]
+id = "stall-note-card-is-read-with-ok"
+channels = ["text"]
+note = "A stall makes a text only note card (seeded here, since the coach runs on a timer). Its only button is OK: it finishes, nothing runs, nothing reaches Hevy."
+[[scenario.seed]]
+table = "approvals"
+row = {kind = "coach_note", summary = "Lift L1 has stalled 3 sessions", text = "Lift L1 has stalled 3 sessions. Check sleep and food this week.", payload = '{}', dedupe_key = "coach:stall_note:L1:2026-11-30", status = "pending", expires_at = "9999-12-31T00:00:00+00:00"}
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=coach:stall_note:L1:2026-11-30/approve"
+[scenario.turn.reply]
+match = ['"status":\s*"done"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {kind = "coach_note", status = "done"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "done", kind = "coach_note"}
+
+
+[[scenario]]
+id = "declined-coach-card-stays-declined-and-never-reaches-hevy"
+channels = ["text"]
+note = "Skip on a 10 percent reset card records the decline and makes no Hevy call. A second tap is refused as already used, so a skipped suggestion is not applied later."
+[[scenario.seed]]
+table = "approvals"
+row = {kind = "hevy_routine_edit", summary = "Reset Lift L1 to 90 percent", text = "Lift L1: 10 percent reset", payload = '{"card": "coach_reset", "why": "Lift L1 stalled 4 sessions"}', dedupe_key = "coach:reset:L1:w-fake-1", status = "pending", expires_at = "9999-12-31T00:00:00+00:00"}
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=coach:reset:L1:w-fake-1/skip"
+[scenario.turn.reply]
+match = ['"status":\s*"skipped"']
+[[scenario.turn.changed]]
+table = "approvals"
+where = {kind = "hevy_routine_edit", status = "skipped"}
+[[scenario.turn.added]]
+table = "approval_events"
+where = {event = "skipped", kind = "hevy_routine_edit"}
+[[scenario.turn.outbox_expect]]
+kind = "blocked_connect"
+count = 0
+[[scenario.turn.outbox_expect]]
+kind = "blocked_dns"
+count = 0
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/approvals/@id:approvals:dedupe_key=coach:reset:L1:w-fake-1/approve"
+status = 409
+[scenario.turn.reply]
+match = ['already used']
+[[scenario.turn.outbox_expect]]
+kind = "blocked_connect"
+count = 0
+[[scenario.turn.outbox_expect]]
+kind = "blocked_dns"
+count = 0
+
+
+[[scenario]]
+id = "a-pending-hevy-card-is-not-applied-by-talking"
+channels = ["text"]
+note = "A waiting Hevy card changes only on a tap. Questions about it, in chat, leave it pending and send nothing out."
+[[scenario.seed]]
+table = "approvals"
+row = {kind = "hevy_routine_edit", summary = "Lift L1: raise 5 lb", text = "Lift L1: raise 5 lb", payload = '{"card": "coach_raise", "why": "Lift L1 hit the top of its range"}', dedupe_key = "coach:raise:L1:w-fake-2", status = "pending", expires_at = "9999-12-31T00:00:00+00:00"}
+[[scenario.turn]]
+say = "What's waiting for me to approve?"
+[scenario.turn.reply]
+none = ['updated lift l1', 'refresh routines']
+[scenario.turn.tools]
+read_only = true
+
+
+# ── Steps ──
+
+[[scenario]]
+id = "how-many-steps-today"
+note = "Amendment 1: a code read of the stored ring reading, with the target. Read only; no Oura call (the seeded reading is inside the 15 minute cache)."
+[[scenario.seed]]
+table = "tracks"
+row = {name = "steps", kind = "metric", title = "Steps", state = '{"source": "oura_steps", "target": 8000}', category = "other"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Steps", recurrence = "daily", category = "other", track_id = "@id:tracks:name=steps", track_role = "main"}
+[[scenario.seed]]
+table = "metric_readings"
+row = {track_id = "@id:tracks:name=steps", day = "@today", value = 5200, as_of = "@now_utc", fetched_at = "@now_utc", attempted_at = "@now_utc"}
+[[scenario.turn]]
+say = "How many steps today?"
+[scenario.turn.reply]
+match = ['5,200', '8,000']
+[scenario.turn.tools]
+read_only = true
+
+
+[[scenario]]
+id = "steps-row-cannot-be-checked-off-by-hand"
+channels = ["text"]
+note = "Amendment 1: complete on a metric track is a 409 whether by route or by chat; nothing is written and the reply says the ring checks it."
+[[scenario.seed]]
+table = "tracks"
+row = {name = "steps", kind = "metric", title = "Steps", state = '{"source": "oura_steps", "target": 8000}', category = "other"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Steps", recurrence = "daily", category = "other", track_id = "@id:tracks:name=steps", track_role = "main"}
+[[scenario.seed]]
+table = "metric_readings"
+row = {track_id = "@id:tracks:name=steps", day = "@today", value = 5200, as_of = "@now_utc", fetched_at = "@now_utc", attempted_at = "@now_utc"}
+[[scenario.turn]]
+[scenario.turn.call]
+as = "user"
+method = "POST"
+path = "/tasks/@id:tasks:text=Steps/complete"
+status = 409
+[scenario.turn.reply]
+match = ['oura ring']
+[[scenario.turn]]
+say = "Mark Steps done"
+[scenario.turn.reply]
+match = ['oura ring']
+
+
+# ── Skill A resume ──
+
+[[scenario]]
+id = "resume-skill-a-by-alias-needs-hevy-and-stays-paused"
+channels = ["text"]
+note = "'Resume the skill work' and 'cleared for skill work' (seeded aliases) are routed to Skill A's restore card, never resumed directly. Hevy cannot be read in a run, so each says nothing was changed and the pause stays open, with no card made."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Skill A", recurrence = "daily", category = "workout"}
+[[scenario.seed]]
+table = "pauses"
+row = {target_kind = "task", target_id = "@id:tasks:text=Skill A", start_day = "@today"}
+[[scenario.seed]]
+table = "hevy_saved_sets"
+row = {task_id = "@id:tasks:text=Skill A", routine_id = "r-fake-1", routine_title = "Upper A", restore = '[{"template_id": "t-fake-1", "snapshot": {}, "neighbor": null, "index": 0}]', remove = '["t-fake-2"]', aliases = '["resume the skill work", "cleared for skill work"]'}
+[[scenario.turn]]
+say = "Resume the skill work"
+outbox = ["blocked_connect", "blocked_dns"]
+[scenario.turn.reply]
+match = ['nothing was changed']
+none = ['resumed']
+[[scenario.turn]]
+say = "Cleared for skill work"
+outbox = ["blocked_connect", "blocked_dns"]
+[scenario.turn.reply]
+match = ['nothing was changed']
+none = ['resumed']

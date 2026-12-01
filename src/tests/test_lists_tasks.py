@@ -84,9 +84,9 @@ def test_a_task_is_completed_once_per_day(db):
     conn = sqlite3.connect(db.DB_PATH)
     conn.execute("INSERT INTO tasks (text, recurrence, created_at) "
                  "VALUES ('vitamins', 'daily', 'x')")
-    conn.execute("INSERT INTO task_completions VALUES (1, '2026-11-12')")
+    conn.execute("INSERT INTO task_completions (task_id, date) VALUES (1, '2026-11-12')")
     try:
-        conn.execute("INSERT INTO task_completions VALUES (1, '2026-11-12')")
+        conn.execute("INSERT INTO task_completions (task_id, date) VALUES (1, '2026-11-12')")
         refused = False
     except sqlite3.IntegrityError:
         refused = True

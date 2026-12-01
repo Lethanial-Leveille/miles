@@ -70,10 +70,13 @@ def voice(db, monkeypatch):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_wrong_calls_cannot_speak_success_or_let_archive_escape(voice, db, reverse):
+def test_wrong_calls_cannot_speak_success_or_let_archive_escape(voice, db, reverse, monkeypatch):
     """The model's batch holds a task_add with no start day and an archive of
     another task. Neither runs. The validated request runs once, from its own
     plan (with the start day), and the reply is written by code."""
+    # A Wednesday, so "starting Monday" is a later day whatever day the suite runs.
+    from datetime import datetime, timezone
+    monkeypatch.setattr(db, "_utc_now", lambda: datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc))
     existing = db.add_task("water plants")
     batch = [block("task_add", {"task": "reading", "recurrence": "daily"}),
              block("archive_task", {"task": "water plants"})]

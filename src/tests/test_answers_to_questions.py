@@ -19,7 +19,10 @@ def tasks(db):
     return db.add_task("Reading", "daily"), db.add_task("Stretching", "daily")
 
 
-def _ask_which(turn, text="Can you cancel that actually", question=ASK, **kw):
+def _ask_which(turn, text="Can you cancel that task actually", question=ASK, **kw):
+    # Not the bare "cancel that": since looser wording 3.4 code answers that one
+    # itself (test_looser_references.py). This wording still reaches the model,
+    # whose question the next turn answers through the follow up path.
     return asyncio.run(turn.run(text, [], draft=question, **kw))
 
 
@@ -67,7 +70,11 @@ def test_a_cancel_of_a_one_time_task_archives_after_the_answer(turn, db):
 def test_both_writes_nothing(turn, db, tasks):
     _ask_which(turn)
     result = asyncio.run(turn.run("both", [], draft="Stopped both."))
-    assert result.text == "Nothing was changed. Please ask for one change at a time."
+    # "Both" is a batch of the two since looser wording 3.5, each under its own
+    # rules. Both are daily, so nothing runs: the first gets its skip or stop
+    # question and the second is named as needing its own. Still no "Stopped".
+    assert result.text == ("Nothing was changed. Ask me about Stretching on its own. "
+                           f"Reading is a daily task. {SKIP_OR_STOP}")
     assert not any(_archived(db, task_id) for task_id in tasks)
 
 
@@ -77,7 +84,9 @@ def test_an_unrelated_answer_is_answered_normally(turn, db, tasks, answer):
     result = asyncio.run(turn.run(answer, [block("set_timer", {"amount": 5, "unit": "minutes"})],
                                   draft="It is sunny."))
     names = {schema["name"] for schema in turn.offered[-1]}
-    assert result.text == "It is sunny." or result.text.startswith("Nothing was changed")
+    # "Never mind" to a waiting question declines it in code (looser wording 3.4).
+    assert (result.text == "It is sunny." or result.text.startswith("Nothing was changed")
+            or result.text == "Okay. Nothing was changed.")
     assert "task_add" not in names and "archive_task" not in names and "set_timer" not in names
     assert not any(_archived(db, task_id) for task_id in tasks)
 
@@ -86,9 +95,11 @@ def test_a_question_older_than_five_minutes_triggers_nothing(turn, db, tasks, mo
     _ask_which(turn)
     now = brain._exchange_clock()
     monkeypatch.setattr(brain, "_exchange_clock", lambda: now + brain.FOLLOWUP_WINDOW_S + 1)
-    calls = len(turn.intent_calls)
     result = asyncio.run(turn.run("Stretching", [], draft="Stretching is a good habit."))
-    assert turn.intent_calls[calls:] == [] and result.text == "Stretching is a good habit."
+    # A short message that names a task now gets the intent step (looser wording
+    # 3.2), but it is not read as an answer to the old question: nothing changes.
+    assert result.text == "Stretching is a good habit."
+    assert not any(_archived(db, task_id) for task_id in tasks)
 
 
 def test_a_question_inside_five_minutes_still_counts(turn, db, tasks, monkeypatch):
@@ -105,15 +116,17 @@ def test_a_question_in_ordinary_chat_triggers_nothing(turn, db, tasks):
 
 
 def test_a_statement_reply_is_not_a_question(turn, db, tasks):
-    asyncio.run(turn.run("Can you cancel that actually", [], draft="Tell me which one."))
-    asyncio.run(turn.run("Stretching", [], draft="Okay."))
-    assert len(turn.intent_calls) == 1
+    asyncio.run(turn.run("Can you cancel that task actually", [], draft="Tell me which one."))
+    result = asyncio.run(turn.run("Stretching", [], draft="Okay."))
+    # The intent step runs (the message names a task, looser wording 3.2) but
+    # with no question before it the word alone asks for nothing.
+    assert result.text == "Okay." and not any(_archived(db, task_id) for task_id in tasks)
 
 
 def test_another_device_does_not_answer_the_question(turn, db, tasks):
     _ask_which(turn, device="app", channel="text")
-    asyncio.run(turn.run("Stretching", [], draft="Nice.", device="pi", channel="voice"))
-    assert len(turn.intent_calls) == 1
+    result = asyncio.run(turn.run("Stretching", [], draft="Nice.", device="pi", channel="voice"))
+    assert result.text == "Nice." and not any(_archived(db, task_id) for task_id in tasks)
 
 
 def test_the_model_gets_the_earlier_request_the_question_and_the_answer():

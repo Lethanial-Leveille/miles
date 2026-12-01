@@ -58,9 +58,13 @@ Timer driven, not long running:
 
 - `miles-health.timer` runs scripts/healthcheck.py every fifteen minutes
 - `miles-wifi.timer` runs scripts/wifi_watchdog.sh every two minutes
-- `miles-hevy.timer` runs scripts/hevy_progress.py every fifteen minutes: a
-  workout from a routine that earned a jump raises that lift's weight in the
-  routine (src/hevy_progress.py). Needs HEVY_API_KEY from .env
+- `miles-hevy.timer` runs scripts/hevy_progress.py every fifteen minutes: the
+  progression coach looks at each new workout once and makes suggestion cards
+  in Nova (src/hevy_coach.py). Since piece C (Nov 30 2026) it never writes to
+  Hevy: only a card he approves is applied (src/hevy_cards.py). Rolling back to
+  code older than piece C must first run `sudo systemctl disable --now
+  miles-hevy.timer`, because the old timer raised weights by itself; re-enable
+  it only once the new code is back. Needs HEVY_API_KEY from .env
 
 **Nothing deploys by itself. Pushing to `main` does not change the Pi.** A
 deploy happens only when he runs `scripts/deploy.sh` on the Pi, after a fresh

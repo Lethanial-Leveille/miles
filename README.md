@@ -2,7 +2,7 @@
 
 **Modular Intelligent Learning and Execution System**
 
-A voice assistant running on a Raspberry Pi 5. Say "Hey Nova" and it listens, checks that the voice belongs to its owner, answers through Claude, and speaks back through ElevenLabs. It reads its owner's Google Calendar, Oura ring, Hevy workouts and job search tracker, looks up anything current on the web, keeps a long term memory, and sets timers and reminders. It changes the calendar when asked, with a thirty minute undo, and raises the weights in his workout routines when a session earns it. Talk over it and it stops to listen. A native Swift companion app talks to the same backend from anywhere.
+A voice assistant running on a Raspberry Pi 5. Say "Hey Nova" and it listens, checks that the voice belongs to its owner, answers through Claude, and speaks back through ElevenLabs. It reads its owner's Google Calendar, Oura ring, Hevy workouts and job search tracker, looks up anything current on the web, keeps a long term memory, and sets timers and reminders. It changes the calendar when asked, with a thirty minute undo, and coaches his workout routines with suggestions he approves in the app before anything changes in Hevy. Talk over it and it stops to listen. A native Swift companion app talks to the same backend from anywhere.
 
 It is an exploration of full stack systems engineering: real time audio on embedded Linux, on device speech and speaker recognition, an LLM agent loop with a permission model enforced in code, and an API reachable from the internet.
 
@@ -313,7 +313,7 @@ Nightly backup tooling is pending review and rollout. See the [private backup an
 | v0.7 | FastAPI backend, JWT, Cloudflare Tunnel, systemd, Nova iOS app | Complete |
 | v0.7.1 | ElevenLabs streaming, sentence router, wake chime | Complete |
 | Unreleased | Native tool use with a permission gate, Google Calendar and Oura, calendar undo, local intent, speculative transcription, eleven_v3 voice | Landed |
-| Unreleased | ReSpeaker XVF3800 array, Deepgram with Whisper fallback, ECAPA verification, web search, Hevy workouts and automatic progression, Prowl job search, barge in, picking up a reply that was cut off | Landed |
+| Unreleased | ReSpeaker XVF3800 array, Deepgram with Whisper fallback, ECAPA verification, web search, Hevy workouts and progression coaching (approved edits only since Nov 30 2026), Prowl job search, barge in, picking up a reply that was cut off | Landed |
 | Unreleased | Push notifications for reminders and timers through Apple's push service, and Apple Health data copied from the phone so Nova can answer about weight and runs | Landed, untested on a real phone |
 | Unreleased | Home or away from a geofence on the phone, the first half of telling an empty apartment from a quiet one | Logging, not yet acted on |
 | Unreleased | Approvals: the Mac proposes texts to students' families and Evallo edits, and nothing runs until he taps Approve in Nova | Landed, first test on a real phone in progress |

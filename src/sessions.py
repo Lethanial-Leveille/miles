@@ -32,6 +32,9 @@ from runtime_profile import headless
 import anthropic
 
 import database
+import metrics
+import pauses
+import placement
 import task_changes
 import push
 import session_schedule
@@ -667,6 +670,19 @@ def tick(now=None, notify=None):
     notify = notify or push.notify
     done = []
     expire_chat_receipts_daily(now)
+    # Close pauses whose day has come and push "back on your list" at 08:00.
+    # Both only record or announce what the pause dates already decided.
+    pauses.daily(now, None if notify is push.notify else notify)
+    # Daily steps (Amendment 1): read the ring, complete the task at the
+    # target and, from 19:00, push the one evening nudge. Never raises.
+    metrics.daily(now, None if notify is push.notify else notify)
+    # Calendar placement (piece B): at the 04:00 task day, after a change to a
+    # non-MILES event, or to retry a block whose outcome was unknown. Does
+    # nothing at all when nothing is placed.
+    try:
+        placement.tick(now)
+    except Exception as exc:
+        print(f"Placement tick failed: {type(exc).__name__}", flush=True)
     for session_type in all_types():
         schedule = session_type.schedule
         if schedule is None:

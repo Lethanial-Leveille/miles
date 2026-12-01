@@ -1,5 +1,5 @@
 [Unit]
-Description=Raise Hevy routine weights every 15 minutes, after a workout earns it
+Description=Coach new Hevy workouts every 15 minutes (cards only, nothing written to Hevy)
 
 [Timer]
 # Hevy's own end of workout prompt can rewrite the routine in the seconds after

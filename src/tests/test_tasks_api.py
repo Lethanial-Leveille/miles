@@ -1,20 +1,19 @@
 """The Tasks tab routes against docs/TASKS_CONTRACT.md: shapes, the 4am day,
 ordering, the 409 and 422 cases, and the backlog route's guarded block removal."""
 
-import os
 import sqlite3
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Barrier, Event
 from types import SimpleNamespace
 from datetime import datetime
 
-import database
+# No module level database.DB_PATH: every test here takes the db fixture
+# (conftest), which points it at its own file. Setting it at import made the
+# process default depend on which file was collected first (review, Nov 30 2026).
+import database                                  # noqa: F401  (the db fixture's module)
 
-database.DB_PATH = os.path.join(tempfile.mkdtemp(), "test_miles.db")
-
-import pytest                                    # noqa: E402
+import pytest                                  # noqa: E402
 from fastapi.testclient import TestClient        # noqa: E402
 
 import server                                    # noqa: E402
@@ -28,8 +27,13 @@ from test_review_v2 import (world, fixed_night, _session, _in_turn,   # noqa: F4
 TASK_KEYS = {"id", "title", "short_title", "notes", "daily", "status", "must_do",
              "scheduled_for", "due_date", "start_date", "overdue", "has_block", "source",
              # Migration 052 (tasks-editing-reading contract).
-             "weekdays", "repeat_label", "track", "assignment", "link"}
-NOW = datetime(2026, 11, 25, 12, 0)              # Wednesday noon, the 4am day is the 25th
+             "weekdays", "repeat_label", "track", "assignment", "link",
+             # Migration 054 (pause, schedules and the coach, piece A).
+             "schedule", "category", "intensity", "week_count", "carried_from", "schedule_note",
+             "paused_until", "pause_id",
+             # Migration 055 (piece B, calendar placement).
+             "placement_note"}
+NOW =datetime(2026, 11, 25, 12, 0)              # Wednesday noon, the 4am day is the 25th
 
 
 @pytest.fixture
@@ -60,7 +64,8 @@ def test_overview_shape_and_labels(client, db):
     later = _add(db, "Lab report", scheduled_for="2026-11-26", due_date="2026-11-27")
     backlog = _add(db, "Project 3", due_date="2026-11-30")
     body = client.get("/tasks/overview").json()
-    assert set(body) == {"today", "days", "backlog", "upcoming_daily"}
+    assert set(body) == {"today", "days", "backlog", "upcoming_daily", "paused"}
+    assert body["paused"] == []
     assert body["upcoming_daily"] == []
     assert body["today"] == "2026-11-25"
     assert [(d["date"], d["label"]) for d in body["days"]] == [
@@ -75,7 +80,9 @@ def test_overview_shape_and_labels(client, db):
         "id": backlog, "title": "Project 3", "short_title": None, "notes": None,
         "daily": False, "status": "pending", "must_do": False, "scheduled_for": None,
         "due_date": "2026-11-30", "start_date": None, "overdue": False, "has_block": False, "source": "manual",
-        "weekdays": None, "repeat_label": None, "track": None, "assignment": None, "link": None}
+        "weekdays": None, "repeat_label": None, "track": None, "assignment": None, "link": None,
+        "schedule": None, "category": None, "intensity": None, "week_count": None, "carried_from": None,
+        "schedule_note": None, "paused_until": None, "pause_id": None, "placement_note": None}
 
 
 def test_days_parameter(client, db):
@@ -241,7 +248,7 @@ def test_reopen_errors(client, db):
     assert client.post(f"/tasks/{daily}/reopen").status_code == 409
     # a daily task done yesterday is not done today
     db_conn = __import__("sqlite3").connect(db.DB_PATH)
-    db_conn.execute("INSERT INTO task_completions VALUES (?, '2026-11-24')", (daily,))
+    db_conn.execute("INSERT INTO task_completions (task_id, date) VALUES (?, '2026-11-24')", (daily,))
     db_conn.commit()
     db_conn.close()
     assert client.post(f"/tasks/{daily}/reopen").status_code == 409
@@ -434,8 +441,9 @@ def test_a_500_on_delete_is_still_502(client, db, monkeypatch):
 
 def _task_state(db):
     with closing(sqlite3.connect(db.DB_PATH)) as conn:
-        return tuple(conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
-                     for table in ("tasks", "task_completions"))
+        # task_completions by its key: completed_on (054) is NULL for every row here.
+        return tuple(conn.execute(f"SELECT {columns} FROM {table} ORDER BY rowid").fetchall()
+                     for table, columns in (("tasks", "*"), ("task_completions", "task_id, date")))
 
 
 @pytest.mark.parametrize("action", ["complete", "reopen"])
@@ -663,7 +671,7 @@ def test_daily_start_eligibility_changes_at_four_without_erasing_history(client,
     task = db.add_task("Reading", "daily", now=NOW, start_date="2026-11-26")
     legacy = _add(db, "Legacy daily", recurrence="daily")
     with closing(sqlite3.connect(db.DB_PATH)) as conn, conn:
-        conn.execute("INSERT INTO task_completions VALUES (?, '2026-11-25')", (task,))
+        conn.execute("INSERT INTO task_completions (task_id, date) VALUES (?, '2026-11-25')", (task,))
     clock["now"] = datetime(2026, 11, 26, 3, 59, 59)
     overview = client.get("/tasks/overview").json()
     assert overview["today"] == "2026-11-25"

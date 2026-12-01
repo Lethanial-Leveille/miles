@@ -31,6 +31,7 @@ import memory_pass
 import phrasebank
 import resume
 import spoken_archive
+import looser
 import task_changes
 import task_intent
 import turn_location
@@ -54,7 +55,10 @@ import pending_action # noqa: F401
 import web_search     # noqa: F401
 import lists_tasks    # noqa: F401
 import tracks_tools   # noqa: F401
-import hevy_edit      # noqa: F401
+import pause_tools    # noqa: F401
+import placement_tools  # noqa: F401
+import steps_tools  # noqa: F401
+import hevy_edit     # noqa: F401
 import evallo_tools   # noqa: F401
 import imessage_tools # noqa: F401
 
@@ -538,6 +542,14 @@ _STAGE_WORDS = {
     "list_pending_memories":   "Looking at what's waiting for review",
     "list_show":               "Reading your list",
     "lower_access":            "Changing access",
+    "pause_item":              "Pausing it",
+    "pauses_read":             "Checking what's paused",
+    "resume_item":             "Resuming it",
+    "schedule_item":           "Putting it on your calendar",
+    "unschedule_item":         "Taking it off your calendar",
+    "week_read":               "Checking your week",
+    "steps_goal":              "Changing your step goal",
+    "steps_read":              "Checking your steps",
     "plan_sessions":           "Planning around your week",
     "remember":                "Remembering that",
     "rename_calendar_events":  "Finding the events",
@@ -1146,6 +1158,12 @@ def _run_tools(tool_uses, model, tier, *, safety=None):
                 output = (f"Refused: {block.name} needs more clearance than "
                           f"{tier}. Say you are not allowed to do that.")
                 is_error = True
+            elif (safety is not None and not safety.allow_writes
+                  and spec.permission not in (Permission.READ, Permission.CONTROL)):
+                # The request was read only (an app turn with no request id).
+                # preflight refuses this on the model's path; this refusal is
+                # here so every path (_run_by_code too) gets it (review, Nov 30 2026).
+                output, is_error = "Nothing was changed. Update Nova to send this change safely.", True
             else:
                 is_write = spec.permission in (Permission.WRITE, Permission.EXTERNAL_WRITE)
                 with pending_action.proposing_tool(spec), task_changes.tool_call(
@@ -1267,7 +1285,7 @@ async def _dispatch_tools(blocks, model, tier, safety):
 # READ tools whose output is already a sentence written for the listener. Other reads
 # return text meant for the model (weather, calendar rows, health numbers), which is
 # not spoken as it stands.
-SPEAKABLE_READS = frozenset({"tasks_today", "list_show"})
+SPEAKABLE_READS = frozenset({"tasks_today", "list_show", "pauses_read", "week_read", "steps_read"})
 
 
 def _read_outputs(results):
@@ -1375,6 +1393,12 @@ def _remember_exchange(key, user_text, reply, possible, tier):
         _last_exchange[key] = (user_text, reply.strip(), _exchange_clock(), possible, tier)
     else:
         _last_exchange.pop(key, None)
+    try:
+        # The same exchange, kept for the next turn's references (looser.py).
+        looser.remember(key, user_text, reply, tier, flagged=possible)
+    except Exception as exc:
+        # The memory only helps the next turn; it must never cost this one.
+        print(f"Exchange not remembered: {type(exc).__name__}", flush=True)
 
 
 def _followup_for(key, answer, tier):
@@ -1406,17 +1430,25 @@ def _log_app_turn(channel, intent, verdict, intent_ms, followup=False):
         "text": (verdict.text if verdict else "")[:200],
         "intent_ms": round(intent_ms),
         "followup": "yes" if followup else "no",
+        # Looser wording: the table keys only, a count and the place. Never the table.
+        "refers": ",".join(getattr(intent, "refers", ()) or ()) if intent else "",
+        "items": len(getattr(intent, "items", ()) or ()) if intent else 0,
+        "place": getattr(intent, "place", "") if intent else "",
     }
     print("App turn: " + " ".join(f"{key}={json.dumps(value)}" for key, value in fields.items()),
           flush=True)
 
 
-async def _ask_queued_question(final_text, channel, device, on_text, safety):
+async def _ask_queued_question(final_text, channel, device, on_text, safety, pause_notes=True):
     """After the reply, the question a Tasks tab check off left for this turn
     (tracks.queue_question), asked once by code. Not when the reply is empty,
     was cut off, or already asks something of its own: it then waits for the
     next turn. Returns (final text, whether it was asked); it is marked asked
-    only once delivered."""
+    only once delivered.
+
+    With no such question, and pause_notes (never on a refusal), the pause
+    notes: the heads up that something is back on his list, once, and then at
+    most one check in question (see pauses.py)."""
     import tracks
     if not final_text or safety.cancelled.is_set() or final_text.rstrip().endswith("?"):
         return final_text, False
@@ -1426,7 +1458,9 @@ async def _ask_queued_question(final_text, channel, device, on_text, safety):
         print(f"Queued question not read: {type(exc).__name__}", flush=True)
         return final_text, False
     if held is None:
-        return final_text, False
+        if not pause_notes or final_text.lstrip().startswith("Nothing was changed"):
+            return final_text, False
+        return await _say_pause_notes(final_text, channel, device, on_text, safety)
     await _say(held["text"], channel, device)
     if safety.cancelled.is_set():
         return final_text, False
@@ -1435,22 +1469,140 @@ async def _ask_queued_question(final_text, channel, device, on_text, safety):
     return f"{final_text} {held['text']}", True
 
 
+async def _say_pause_notes(final_text, channel, device, on_text, safety):
+    """"Back on your list today: X." once, after the first reply of the day,
+    then a check in question on a pause whose check in day has come. Each is
+    written to pause_notices only once fully delivered (not cut off), so a
+    reply that was cut off says it again next time."""
+    import sqlite3
+    from contextlib import closing
+    import database
+    import pauses
+    try:
+        today = database.task_day(database.task_clock())
+        with closing(sqlite3.connect(database.DB_PATH)) as conn:
+            conn.row_factory = sqlite3.Row
+            heads = pauses.headsup_reply(conn, today)
+            check = pauses.next_check_in(conn, today)
+    except Exception as exc:
+        print(f"Pause notes not read: {type(exc).__name__}", flush=True)
+        return final_text, False
+    asked = False
+    # Each notice is claimed before it is said, so a reply racing another
+    # (voice and the app, or the push) never says it twice. One not fully
+    # delivered is given back and said next time: cut off, the turn cancelled
+    # mid speech (CancelledError) or any error in saying it (review, Nov 30 2026).
+    if heads is not None:
+        text, ids = heads
+        won = pauses.claim_notice(ids, "headsup_reply")
+        if won != list(ids):
+            # Another reply holds them (claims are one transaction): it says them.
+            pauses.release_notice(won, "headsup_reply")
+        elif await _deliver_claimed(text, channel, device, on_text, safety,
+                                    lambda: pauses.release_notice(ids, "headsup_reply")):
+            final_text = f"{final_text} {text}"
+        else:
+            return final_text, False
+    if check is not None:
+        question, pause_id = check
+        if pauses.claim_notice([pause_id], "check_in"):
+            if not await _deliver_claimed(question, channel, device, on_text, safety,
+                                          lambda: pauses.release_notice([pause_id], "check_in")):
+                return final_text, False
+            final_text = f"{final_text} {question}"
+            asked = True
+    if not asked:
+        # The evening steps nudge (Amendment 1): in the first reply after
+        # 19:00 when the push has not said it. Claimed and given back with the
+        # same clock reading, so a reply that crosses 04:00 never touches the
+        # next day's row.
+        try:
+            import metrics
+            nudge = await asyncio.to_thread(metrics.nudge_text)
+        except Exception as exc:
+            print(f"Steps nudge not read: {type(exc).__name__}", flush=True)
+            nudge = None
+        stamp = metrics._now() if nudge else None
+        if nudge and metrics.claim_nudge(stamp):
+            if not await _deliver_claimed(nudge, channel, device, on_text, safety,
+                                          lambda: metrics.release_nudge(stamp)):
+                return final_text, False
+            final_text = f"{final_text} {nudge}"
+    return final_text, asked
+
+
+async def _deliver_claimed(text, channel, device, on_text, safety, release):
+    """Say a claimed notice. True when it was delivered in full; otherwise
+    the claim is given back (release) and False is returned, or the error
+    (a cancel included) is raised again after giving it back."""
+    try:
+        await _say(text, channel, device)
+        if safety.cancelled.is_set():
+            _release_quietly(release)
+            return False
+        _emit(on_text, "delta", " " + text)
+        return True
+    except BaseException:
+        _release_quietly(release)
+        raise
+
+
+def _release_quietly(release):
+    try:
+        release()
+    except Exception as exc:
+        print(f"Notice claim not given back: {type(exc).__name__}", flush=True)
+
+
+async def _run_by_code(gates, model, tier, safety):
+    """Run the calls code validated, in order, each bound to its own validated
+    ids and day, with no model round. Used when code resolved the request
+    itself (a reference, an answer to its own question, several items). The
+    results are the tools' own, so the reply is built only from what ran."""
+    safety.guarded = True
+    results = []
+    for index, gate in enumerate(gates):
+        args = gate.clean_call if gate.clean_call is not None else gate.call
+        block = SimpleNamespace(type="tool_use", id=f"by_code_{index}", name=gate.tool, input=dict(args))
+        tokens = ((AUTHORIZED_TASK, AUTHORIZED_TASK.set(gate.target_id)),
+                  (AUTHORIZED_DAY, AUTHORIZED_DAY.set(gate.plan.get("day"))),
+                  (AUTHORIZED_ITEM, AUTHORIZED_ITEM.set(gate.plan.get("item_id"))),
+                  (AUTHORIZED_PLAN, AUTHORIZED_PLAN.set(dict(gate.plan))))
+        try:
+            # The change ids this one call wrote, so a batch can tell which of
+            # its items still stand after a partial take back.
+            with task_changes.collect() as written:
+                [result] = await asyncio.to_thread(_run_tools, [block], model, tier, safety=safety)
+            result["changes"] = list(written)
+        finally:
+            for variable, token in tokens:
+                variable.reset(token)
+        results.append(result)
+    safety.used = True
+    return results
+
+
 async def _answer_in_code(text, user_text, device, channel, tier, on_text, held, safety,
-                          asked_choice=False, possible=True):
+                          asked_choice=False, possible=True, pause_notes=True, stage=None):
     """End a turn with words written by code, no model call. Used when the intent
     step refused a request or asked a question: nothing ran, so nothing but the
     plain refusal or question may be said."""
     heard = _Heard()
     await _deliver_tool_reply(text, channel, device, on_text, safety, heard, set())
     final_text = "" if safety.cancelled.is_set() else screen_text.for_display(text, channel)
-    if not heard.cut:
-        final_text, asked = await _ask_queued_question(final_text, channel, device, on_text, safety)
+    # A turn that asked its own question (stage) never gets a second one after it.
+    if not heard.cut and not stage:
+        final_text, asked = await _ask_queued_question(final_text, channel, device, on_text, safety,
+                                                       pause_notes=pause_notes)
         possible = possible or asked
     if held is not None and not safety.cancelled.is_set():
         held.flush(final_text)
     if asked_choice and final_text and not heard.cut and not safety.cancelled.is_set():
         # Only a question that was delivered in full can be answered next turn.
         pending_action.present_choice()
+    if stage and final_text and not heard.cut and not safety.cancelled.is_set():
+        # The same rule for a question looser.py asked.
+        looser.stage(safety.exchange_key, tier, stage)
     if final_text:
         save_message("assistant", heard.text() if heard.cut else final_text, device=device,
                      channel=channel)
@@ -1480,6 +1632,8 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
     # Every change this turn makes is logged as said aloud (the Pi) or typed in
     # the app's chat. The REST routes log as app.
     origin_token = task_changes.ORIGIN.set("chat" if device == "app" else "voice")
+    # What this turn learns for the next one's references (looser.py).
+    looser_token = looser.begin_turn()
     try:
         # His location, if the app sent one, lives for this turn only; see turn_location.
         with turn_location.for_turn(*(location or (None, None))), \
@@ -1495,6 +1649,7 @@ async def ask_nova_async(user_text: str, device: str = "pi", channel: str = "voi
         raise
     finally:
         task_changes.ORIGIN.reset(origin_token)
+        looser.end_turn(looser_token)
         if timed:
             try:
                 if reply_text is None:
@@ -1554,7 +1709,7 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
         if device == "app":
             _log_app_turn(channel, None, SimpleNamespace(kind="refuse", text=refusal), 0.0)
         return await _answer_in_code(refusal, user_text, device, channel, tier, on_text,
-                                     None, safety, possible=False)
+                                     None, safety, possible=False, pause_notes=False)
 
     # A few reads are answered and spoken by code (task_intent.code_read): "what's
     # on my list" is today's tasks, where by voice the model asked which list.
@@ -1562,6 +1717,10 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     if read is not None and permits(registry.get(read[0]), tier):
         if speculation is not None:
             speculation.cancel()
+        if read[0] == "tasks_today" and channel != "text":
+            # The voice list is the short one (A3): the Tasks tab and the text
+            # channel keep the full list.
+            read = ("tasks_today", {"voice": True})
         # Logged like a model's tool call, so the turn's record (and the
         # acceptance check "tool tasks_today was called") shows what was read.
         answer = str(registry.call(*read))
@@ -1580,9 +1739,29 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     # stop choice, a pending confirmation and a message the wide check already
     # flags keep their own paths.
     answer_ctx = None
-    if choice is None and not safety.expected_confirmation and not wide:
+    # Also when the wide check flags it but the words are a plain yes to what she
+    # just proposed ("yes, let's go with your recommendation"): looser wording 3.8.
+    if choice is None and not safety.expected_confirmation and (not wide or looser.is_bare_acceptance(user_text)):
         answer_ctx = _followup_for(safety.exchange_key, user_text, tier)
-    needs_intent = choice is not None or (not safety.expected_confirmation and wide) or answer_ctx is not None
+    # Looser wording: a turn the word list missed still gets the intent step
+    # when it uses a verb the list lacks, names one of his tasks, or is a short
+    # message right after a change turn. A question or a read never does.
+    loose = (not wide and choice is None and not safety.expected_confirmation
+             and not task_intent.is_read_request(user_text)
+             and looser.flags(user_text, safety.exchange_key, tier))
+    # A question code asked last turn ("Which task?", "Do you want me to ...?")
+    # is answered in code, with no intent call. It is always taken, so it is
+    # used once and any other turn drops it.
+    staged_answer = None
+    staged_entry = looser.take_staged(safety.exchange_key, tier)
+    if safety.expected_confirmation:
+        staged_entry = None        # a waiting proposal's yes or no is never an answer to this one
+    if staged_entry is not None and choice is None:
+        staged_answer = looser.answer_staged(staged_entry, user_text, key=safety.exchange_key, tier=tier)
+    needs_intent = (choice is not None or (not safety.expected_confirmation and (wide or loose))
+                    or answer_ctx is not None or staged_answer is not None)
+    effective_text = user_text
+    outcome = None
     plain_on_text = on_text
     # A yes or no to a pending proposal can run an external change, so its
     # model text is held just like a new request's: "Done" is never shown
@@ -1594,15 +1773,45 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     if needs_intent:
         safety.flagged = True
         intent_started = time.monotonic()
-        if answer_ctx is not None:
-            intent = await task_intent.request_intent(_claude(), user_text, None, followup=answer_ctx)
+        # The referent table for this turn, built by code. The intent call is
+        # given it as plain lines and may only pick keys from it.
+        lines = looser.table(safety.exchange_key, tier, waiting=choice is not None)
+        if staged_answer is not None:
+            outcome, answer_ctx = staged_answer, None
         else:
-            intent = await task_intent.request_intent(_claude(), user_text, choice[1] if choice else None)
-        intent_ms = (time.monotonic() - intent_started) * 1000.0
-        timing.note_intent(intent_ms)       # first write wins, so request_intent's own note is kept
-        verdict = task_intent.validate(intent, user_text, choice=choice, tier=tier, followup=answer_ctx)
+            context_token = task_intent.INTENT_CONTEXT.set(
+                looser.context_text(lines, looser.list_in_window(safety.exchange_key, tier)))
+            try:
+                if answer_ctx is not None:
+                    intent = await task_intent.request_intent(_claude(), user_text, None, followup=answer_ctx)
+                else:
+                    intent = await task_intent.request_intent(_claude(), user_text,
+                                                              choice[1] if choice else None)
+            finally:
+                task_intent.INTENT_CONTEXT.reset(context_token)
+            intent_ms = (time.monotonic() - intent_started) * 1000.0
+            timing.note_intent(intent_ms)       # first write wins, so request_intent's own note is kept
+            outcome = looser.interpret(intent, user_text, lines, key=safety.exchange_key, tier=tier,
+                                       today=None, followup=answer_ctx, choice=choice,
+                                       waiting=staged_entry is not None)
+        if outcome.verdict is not None:
+            verdict = outcome.verdict
+        elif outcome.batch is not None:
+            # Several items, each already validated on its own (looser.py).
+            verdict = task_intent.Verdict("batch")
+        else:
+            intent, effective_text = outcome.intent, outcome.utterance
+            # A resolved request is validated as an ordinary one: the words are
+            # now a plain command, so no follow up or pending choice applies.
+            verdict = task_intent.validate(intent, effective_text,
+                                           choice=None if outcome.by_code else choice, tier=tier,
+                                           followup=None if outcome.by_code else answer_ctx)
+            if outcome.by_code:
+                looser.ensure_call(verdict, intent, effective_text)
+            # The one change check of the dispatch reads the words as resolved.
+            safety.utterance = effective_text
         timing.note_verdict(verdict.kind)
-        if answer_ctx is not None and verdict.kind == "none":
+        if (answer_ctx is not None or loose) and verdict.kind == "none":
             # Not about the change after all: an ordinary turn, as fast as one
             # the wide check never flagged, with no mutating tool offered.
             held, on_text, safety.flagged = None, plain_on_text, False
@@ -1612,14 +1821,58 @@ async def _committed_turn(user_text, device, channel, tier, on_text, speculation
     possible = wide or (verdict is not None and verdict.kind != "none")
     safety.possible_change = possible
     if needs_intent:
+        if verdict.kind == "batch":
+            # Code runs the validated calls itself, in the order said. The model
+            # is not asked to call a tool on a batch turn, and the reply is built
+            # only from each item's own result.
+            if speculation is not None:
+                speculation.cancel()
+            batch = outcome.batch
+            # The batch's own change ids, from its own calls (never a database
+            # wide watermark, which also caught other conversations' changes).
+            with task_changes.collect() as written:
+                results = await _run_by_code([gate for _title, gate in batch.runs], model, tier, safety)
+                for title, step, words in batch.then:
+                    # A step that depends on the ones before it (place a book just
+                    # added) is validated only now, and only if they all went through.
+                    if any(result["is_error"] for result in results):
+                        break
+                    later = task_intent.validate(step, words, tier=tier)
+                    if later.kind != "act" or (later.gate.clean_call is None and later.gate.call is None):
+                        batch.refusals.append(re.sub(r"^Nothing was changed\.\s*", "", later.text or "")
+                                              or f"I couldn't finish that for {title}.")
+                        break
+                    batch.runs.append((title, later.gate))
+                    results += await _run_by_code([later.gate], model, tier, safety)
+                text = looser.finish_batch(batch, results, written)
+            question = batch.question
+            if question is not None and question.choice:
+                pending_action.ask_choice(*question.choice)
+            return await _answer_in_code(text, user_text, device, channel, tier, on_text, held, safety,
+                                         asked_choice=bool(question is not None and question.choice),
+                                         possible=True,
+                                         stage=question.staged if question is not None else None)
         if verdict.kind in ("refuse", "ask"):
             if verdict.choice:
                 pending_action.ask_choice(*verdict.choice)
+            # A refusal or a question never carries the pause notes: the
+            # heads up waits for the first reply that is not one.
             return await _answer_in_code(verdict.text, user_text, device, channel, tier,
                                          on_text, held, safety, asked_choice=bool(verdict.choice),
-                                         possible=possible)
+                                         possible=possible, pause_notes=False, stage=verdict.staged)
         if verdict.kind == "act":
             safety.gate = verdict.gate
+            gate = verdict.gate
+            if (outcome is not None and outcome.by_code
+                    and (gate.clean_call is not None or gate.call is not None)):
+                # Code resolved what he meant ("it", "that", an answer to its own
+                # question), so the validated call runs as validated, with no
+                # model round that could name something else or claim a result.
+                if speculation is not None:
+                    speculation.cancel()
+                results = await _run_by_code([gate], model, tier, safety)
+                return await _answer_in_code(_code_reply(results), user_text, device, channel, tier,
+                                             on_text, held, safety, possible=True)
         else:
             # The model called it no_change. The covered tools stay hidden and
             # the calendar, remember and the other tools keep their own flow.

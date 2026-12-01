@@ -37,7 +37,7 @@ class FakeService:
     def __init__(self, events, calendars=None):
         self.events_by_calendar = events
         self.calendar_items = calendars if calendars is not None else [
-            {"id": "miles_id", "summary": "MILES"},
+            {"id": "miles_id", "summary": "MILES", "accessRole": "owner"},
             {"id": "primary", "summary": "Lethanial", "primary": True},
         ]
         self.listed, self.deleted, self.patched, self.inserted = [], [], [], []

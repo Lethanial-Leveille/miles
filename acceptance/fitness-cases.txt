@@ -1,0 +1,24 @@
+# The run list for the fitness scenarios of docs/work/pause-schedules-coach-contract.md
+# (acceptance/scenarios/fitness.toml). 9 cases, text only, no reruns. The coach itself runs
+# on a timer and Hevy and Oura are blocked in a run, so its cards are seeded and tapped by
+# route; see the header of fitness.toml.
+# Nothing here approves a run: the owner approves the plan hash and estimate that
+#   scripts/accept --plan --contract docs/work/pause-schedules-coach-contract.md --commit <sha> --cases acceptance/fitness-cases.txt
+# prints. The three smoke cases must be added to the list before a pre-deploy run.
+
+# Pause (A1).
+pause-workouts-for-three-days
+paused-workout-is-off-the-list-and-cannot-be-done
+
+# Lifting and the coach's cards (C).
+hows-my-lifting-is-read-only
+stall-note-card-is-read-with-ok
+declined-coach-card-stays-declined-and-never-reaches-hevy
+a-pending-hevy-card-is-not-applied-by-talking
+
+# Steps (Amendment 1).
+how-many-steps-today
+steps-row-cannot-be-checked-off-by-hand
+
+# Skill A resume.
+resume-skill-a-by-alias-needs-hevy-and-stays-paused

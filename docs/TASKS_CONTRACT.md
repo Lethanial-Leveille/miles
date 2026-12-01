@@ -9,7 +9,9 @@ approved at `2203bbc`. The request intent contract
 ([tasks-editing-reading-contract.md](work/tasks-editing-reading-contract.md),
 revision 3) adds editing, weekday repeats, the change log, undo and the
 Idempotency-Key header (migration 052, below), and tracks, books and links
-(migration 053, below).
+(migration 053, below). The pause, schedules and coach contract
+([pause-schedules-coach-contract.md](work/pause-schedules-coach-contract.md))
+adds pauses and schedules (054), placement (055) and the Hevy cards (056).
 
 ## Task object
 
@@ -18,14 +20,17 @@ Idempotency-Key header (migration 052, below), and tracks, books and links
  "notes": null, "daily": false, "status": "pending", "must_do": false,
  "scheduled_for": null, "due_date": "2026-11-30", "start_date": null, "overdue": false, "has_block": false,
  "source": "manual", "weekdays": null, "repeat_label": null, "track": null, "assignment": null,
- "link": null}
+ "link": null, "schedule": null, "category": null, "intensity": null, "week_count": null,
+ "carried_from": null, "schedule_note": null, "paused_until": null, "pause_id": null,
+ "placement_note": null}
 ```
 
 - `title` is the task text; `short_title`, `notes`, `scheduled_for` and `due_date` can be null.
 - `status` is `pending` or `done`. A daily task is `done` when it has a completion on the 4am day the
   response is for; a one time task is `done` when its status is done.
 - `overdue` is true for a pending one time task whose `scheduled_for` or `due_date` is before today.
-- `has_block` is true when the task has a MILES calendar block id (no Google call is made to check it).
+- `has_block` is true when the task has a MILES calendar block id, or (migration 055) an active placement
+  today (no Google call is made to check either).
 - `start_date` is the first eligible 04:00 task day of a daily task. Null
   means the existing every day behavior. One time tasks have no start date.
   Migration 046 adds the nullable column after 045, with no backfill or
@@ -56,6 +61,39 @@ Idempotency-Key header (migration 052, below), and tracks, books and links
   book's app, kind `app`: `ibooks://` "Open Books", `kindle://` "Open Kindle",
   `libby://` "Open Libby", and null for a physical copy or an unknown app.
   Every other task has a null `link`.
+- **Pause, schedules and the weekly grace (migration 054,
+  [pause-schedules-coach-contract.md](work/pause-schedules-coach-contract.md), piece A).** New fields:
+  - `schedule`: the stored schedule or null. `{"kind":"daily"}`, `{"kind":"weekdays","days":[...]}`,
+    `{"kind":"every_n_days","n":2-30,"anchor":"YYYY-MM-DD"}` or `{"kind":"per_week","n":1-6,"days":[...]}`.
+    It wins over `weekdays`; a null schedule means what `weekdays` says. A weekdays schedule also writes
+    `weekdays`. `repeat_label` reads "Every 3 days", "2× a week" or "2× a week, Mon Wed Fri".
+  - `category` (`workout`, `cardio`, `reading`, `other`, or null) and `intensity` (`hard`, `easy`, or null).
+  - `week_count`: `{"done": k, "of": n}` for a per week item (n after paused days), else null. The title
+    never changes.
+  - `carried_from`: `YYYY-MM-DD` when a weekly item (a weekdays schedule) missed its day and is still on
+    the list for the grace days after it, else null. A completion then counts for that day.
+  - `schedule_note`: "This breaks the no hard session before legs rule." when the hard day rule left a week
+    no allowed day, else null.
+  - `paused_until` and `pause_id`: set on a Task under a running pause (the Paused section); null otherwise.
+  - The weekly grace is 3 task days, one stored setting (`task_settings.weekly_grace_days`). It applies to
+    weekdays schedules only; a paused day and a skipped day get none.
+  - A `youversion` link kind ("Open in YouVersion", `https://www.bible.com/bible/116/<USFM>.<chapter>.NLT`)
+    and a `youtube` search link ("Find on YouTube") are built from `assignment` for Proverbs and Bible
+    chapter tasks and for the overview task. An older Nova opens an unknown kind in Safari.
+- **Optional calendar placement (migration 055,
+  [pause-schedules-coach-contract.md](work/pause-schedules-coach-contract.md), piece B).**
+  - `placement_note`: "Couldn't find a time today." when the task (or its track) is placed and the last
+    run found no free slot for it today, else null. It is not an error: the item stays on the list.
+  - Tasks and tracks gain `placed` (0 or 1), `window_start` and `window_end` ("HH:MM", null for none) and
+    `duration_min`. They are not Task fields and have no REST route; they are set by voice and chat.
+  - "schedule X" asks "How long does it take?" while the duration is unknown, and "Between what times?"
+    for an item that is not workout or cardio and has no window (workout and cardio default to 07:00 to
+    21:00). "schedule X for 45 minutes between 6 and 8 PM" sets both at once. "unschedule X" clears
+    `placed` and keeps the duration and window. Both write a `task_changes` row and are undoable;
+    placement runs themselves never write one.
+  - The blocks go on the MILES calendar only, through the guarded MILES only path, today to two days
+    ahead, in the background after the write; a Google failure never undoes the write. Evallo and every
+    other event are only read, as busy time.
 
 ## Routes
 
@@ -69,8 +107,12 @@ All need the normal full login JWT. Errors include `detail` and may have additio
 {"today": "2026-11-25",
  "days": [{"date": "2026-11-25", "label": "Today", "tasks": [Task]},
           {"date": "2026-11-26", "label": "Thursday Nov 26", "tasks": [Task]}],
- "backlog": [Task], "upcoming_daily": [Task]}
+ "backlog": [Task], "upcoming_daily": [Task], "paused": [Task]}
 ```
+
+`paused` (migration 054) lists every task under a running pause, each with `paused_until` (the day it is
+back, null for no end) and `pause_id`; a track pause lists the track's tasks and a group pause every
+repeating task in the group. A paused task is in no other list and is not due.
 
 - Today: daily tasks whose start is null, today or earlier; one time tasks scheduled today or earlier that are pending (earlier ones have
   `overdue` true); and one time tasks completed today (status done), so a checked item stays visible.
@@ -167,6 +209,54 @@ or `That task is not done today` for a daily task. A daily task before its
 first day also returns `not_done` and preserves any prestart history. No task
 state changes on refusal.
 
+A paused item's complete and reopen answer 409 `paused` ("<title> is paused. Nothing was changed.", with
+the current Task) after `day_changed` and before `skipped`; PATCH and DELETE still work. A weekly item
+carried from a missed day is completed for that day (`task_completions` dated the missed day, its track
+advancing once); outside the grace, or on a day an every n days item is not due, complete is 409
+`not_today` as before. A per week item that is not shown today still counts when completed.
+
+### `POST /pauses/{id}/resume`
+
+Ends a pause today. The body is empty or `{}`, and the request takes an `Idempotency-Key`. Answers
+`{"task": Task | null, "change_id": N}` (`task` is null for a group pause), or `{"approval_id": N}` when the
+item resumes through an approval (piece C: an item with a saved Hevy record, Skill A). 404 for an unknown
+pause, 409 `not_paused`, 503 `hevy_unavailable` when Hevy can't be read to make that approval ("Nothing was
+changed. Hevy didn't answer in time.", nothing written). The pause row stays, with its resume day set to
+today, so the days it covered still read as paused. An item resumed through its approval keeps its pause
+until the approval is applied in full; then the pause ends with `resumed_by` `approval`.
+
+### Hevy cards (piece C, migration 056)
+
+The existing approvals routes carry two new kinds, made by the Pi alone and never handed to the Mac:
+
+- **`hevy_routine_edit`**: a change to his Hevy routines (an edit he asked for by voice or chat, a coach
+  suggestion, a deload, the deload return, the Skill A restore). Approve and Skip.
+- **`coach_note`**: a text only coach card (a stall, the first week back). Its only button is OK, which is
+  `POST /approvals/{id}/approve` and answers the row with `status` `done`.
+
+Both kinds are pushed with the category **`MILES_REVIEW`** (title "Hevy" or "Coach"), which has no
+lock screen buttons: a tap opens the card in Approvals, so nothing is approved without the whole card
+on screen. Other kinds keep `MILES_APPROVAL`.
+
+Each approval object gains **`detail`**: the summary line, an optional `Why: ...` line and notices, then
+for each routine the full before and after as one listing. Every line is shown; a removed line starts
+`- `, an added line `+ `, an unchanged one two spaces. Show it scrollable and monospaced. It is never longer
+than 60,000 characters (longer proposals arrive as one card per routine). `payload` for these kinds is
+`{"card": ..., "why": ... | absent, "routines": [title, ...], "notices": [...] | absent, "options": [...] |
+absent, "choice": ... | absent}`; the full routine snapshots stay on the Pi.
+
+- **Approve** (`POST /approvals/{id}/approve`) applies the card before answering and returns the row with
+  `status` `done` or `failed` and `result`, the sentence to show: "Updated Lift L1. Refresh routines in
+  the Hevy app.", "Your routine changed in Hevy since this was proposed. Nothing was changed. I can propose
+  it again.", or a per routine report ("Updated A. Hevy didn't save B as planned. I put it back as it was.
+  Not tried: C.").
+- **A card with `options`** (the variation swap) has no plain Approve (422 "Choose one."): the choice is
+  `POST /approvals/{id}/choose` with one of the options, which applies it and answers the same way.
+- **Errors:** 409 "Nothing was changed. That card was already used.", 410 "Nothing was changed. That card
+  expired.", 404 unknown.
+- **Expiry:** an edit he asked for, 2 hours; a coach card, 7 days; the deload return never expires
+  (`expires_at` is `9999-12-31T00:00:00+00:00`). The deload return is listed first once it is offered.
+
 ### `POST /tasks/{id}/backlog`
 
 Clears `scheduled_for` and `must_do`, and removes the task's MILES block if it has one, only through the
@@ -199,7 +289,11 @@ behavior above, including `day_changed` on a retry after 04:00.
   recurring task is 409 `not_one_time`. On a track task `title` and `repeat`
   are 409 `track_task`; `weekdays` edits the track's schedule. Answers
   `{"task": Task | null, "change_id": N, "calendar": "moved" | "not_moved" |
-  "unknown" | null}`.
+  "unknown" | null}`. Migration 054 adds `schedule` (the stored schedule
+  above; 422 when it cannot be stored, such as n greater than the allowed
+  days; not with `weekdays`). `weekdays` on an every n days or per week item
+  is 409 `schedule_kind`. Choosing days with `weekdays` clears a stored
+  schedule, since a stored one would win.
 - `DELETE /tasks/{id}` archives; answers `{"change_id": N}`. 404 unknown or
   archived; 409 `track_task` for a track task.
 - `POST /tasks/changes/{id}/undo` answers `{"said": "...", "task": Task |
@@ -242,14 +336,38 @@ most once per task day), so undo and reopen reverse both together.
   types a link: podcast links come from iTunes Search, a video URL is kept
   only when YouTube oEmbed confirms its title.
 
+### Daily steps, the `metric` track (Amendment 1, migration 054)
+
+A `metric` track (source `oura_steps`) has one daily task, category `other`, never `cardio`. Its target is
+in the track's state and is set by voice or chat only ("set my step goal to N", 1,000 to 50,000, undoable);
+there is no REST route for it. No new Task field.
+
+- The Task `title` is "Steps: <latest> of <target>" or "Steps: no reading yet", read from the last stored
+  Oura reading. The overview, the voice list and the timer read Oura at most every 15 minutes; a failed
+  read keeps the last value. Once done, the day shows the logged reading.
+- It completes itself when the reading reaches the target (a system write: a `task_completions` row and a
+  `track_log` row, no `task_changes` row, so nothing to undo). It writes nothing a second time that day,
+  on a paused day, or on a skipped day.
+- `POST /tasks/{id}/complete` and `/reopen` answer 409 `metric` ("This one checks itself from your Oura
+  ring.", with the current Task) and change nothing. An older Nova shows the detail as it does for any
+  other 409.
+- Pausing it is an ordinary pause. The evening nudge (from 19:00, once a day, only under 75% of the target,
+  skipped after cardio, on a paused day, or when the sync time is unknown) is a push and a spoken or chat
+  line, not a field.
+
 ## Change log and undo (migration 052)
 
 `task_changes` holds one row per user visible write: every mutating tool call
 and every task REST write, in the same transaction as the write for task
 writes. Task writes are undoable and list every row they touched with its
 before and after image. A calendar write is a row of kind `calendar` that
-delegates to the existing calendar undo. Every other write is not undoable and
-carries a summary. Undo looks only at the newest row not undone in the last 30
+delegates to the existing calendar undo. A list add and a list check off are
+undoable too and list the item's row (looser wording contract, Nov 30 2026).
+Several items asked for in one spoken request are one row of kind `batch`
+that lists every row they touched, so one undo takes all of them back or
+none. "schedule X" and "unschedule X" (migration 055) are task writes too
+(kinds `place_set` and `place_clear`), undoable like any other; the calendar
+blocks follow the undone setting on the next placement run. Every other write is not undoable and carries a summary. Undo looks only at the newest row not undone in the last 30
 minutes, and applies only if every listed row still equals its after image.
 Rows older than 7 days in `task_changes`, and older than 24 hours in
 `request_keys`, are deleted once a task day by the sessions tick.

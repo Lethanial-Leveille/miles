@@ -64,7 +64,16 @@ def inspect_file(fd, name):
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
         return
+    # SQLite unlinks its -wal/-shm/-journal sidecar when the last connection
+    # closes; a stat that lands mid unlink sees link count 0. That file is
+    # already gone, so treat it as not found (owner approved Nov 30 2026).
+    if (info.st_nlink == 0 and name.endswith(SQLITE_SIDECARS)
+            and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()):
+        return
     check_file(info)
+
+
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
 class State:

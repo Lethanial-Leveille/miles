@@ -36,3 +36,53 @@ def canonical(name):
         if book.casefold() == wanted:
             return book
     return None
+
+
+# ── Links (piece A4 of docs/work/pause-schedules-coach-contract.md) ──
+# Built from a task's assignment, never from its title. USFM codes are the
+# YouVersion book codes, in the same order as CHAPTERS.
+USFM = dict(zip(CHAPTERS, (
+    "GEN EXO LEV NUM DEU JOS JDG RUT 1SA 2SA 1KI 2KI 1CH 2CH EZR NEH EST JOB PSA PRO ECC SNG ISA JER LAM "
+    "EZK DAN HOS JOL AMO OBA JON MIC NAM HAB ZEP HAG ZEC MAL MAT MRK LUK JHN ACT ROM 1CO 2CO GAL EPH PHP "
+    "COL 1TH 2TH 1TI 2TI TIT PHM HEB JAS 1PE 2PE 1JN 2JN 3JN JUD REV").split()))
+
+YOUVERSION_BIBLE_ID = 116   # NLT
+
+
+def chapter_link(book, chapter):
+    """A universal link the YouVersion app opens when it is installed (Safari
+    opens the chapter otherwise), or None for an unknown book or chapter."""
+    book = canonical(book)
+    if book is None or not isinstance(chapter, int) or not 1 <= chapter <= CHAPTERS[book]:
+        return None
+    return {"url": f"https://www.bible.com/bible/{YOUVERSION_BIBLE_ID}/{USFM[book]}.{chapter}.NLT",
+            "kind": "youversion", "label": "Open in YouVersion"}
+
+
+def overview_link(book):
+    """A YouTube search for the BibleProject overview of a book. A search
+    link, so it can never name a wrong video (the owner's decision)."""
+    from urllib.parse import quote_plus
+    book = canonical(book)
+    if book is None:
+        return None
+    return {"url": "https://www.youtube.com/results?search_query=" + quote_plus(f"BibleProject overview {book}"),
+            "kind": "youtube", "label": "Find on YouTube"}
+
+
+def link_for_assignment(assignment):
+    """The link an assignment string carries, or None. Shapes: proverbs:<day>,
+    bible:c<cycle>:<Book>:<chapter>, bible_overview:c<cycle>:<Book>."""
+    if not isinstance(assignment, str):
+        return None
+    head, _, rest = assignment.partition(":")
+    if head == "proverbs":
+        return chapter_link("Proverbs", int(rest)) if rest.isdigit() else None
+    if head == "bible":
+        middle, _, chapter = rest.rpartition(":")
+        _cycle, _, book = middle.partition(":")
+        return chapter_link(book, int(chapter)) if chapter.isdigit() else None
+    if head == "bible_overview":
+        _cycle, _, book = rest.partition(":")
+        return overview_link(book)
+    return None

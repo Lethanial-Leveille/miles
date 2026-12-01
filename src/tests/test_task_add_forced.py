@@ -87,7 +87,11 @@ def test_a_wrong_call_for_a_stop_is_refused_not_replaced(turn, db):
     assert db.get_task(task)["archived_at"] is None
 
 
-def test_the_started_day_comes_from_the_plan_not_the_model(turn, db):
+def test_the_started_day_comes_from_the_plan_not_the_model(turn, db, monkeypatch):
+    # A Wednesday, so "starting Monday" is a later day whatever day the suite runs
+    # (on a Monday itself the resolver asks which Monday).
+    from datetime import datetime, timezone
+    monkeypatch.setattr(db, "_utc_now", lambda: datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc))
     result = asyncio.run(turn.run("Add reading every day starting Monday",
                                   [block("task_add", {"task": "reading", "recurrence": "daily",
                                                       "start_date": "2030-01-01"})]))

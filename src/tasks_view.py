@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout  # the builtin TimeoutError since 3.11
 from datetime import date, datetime, timedelta
 
+import pauses
+import schedules
 import task_changes
 import task_scheduling
 from database import (
@@ -80,6 +82,10 @@ def serialize(task, today, done_on=None):
     status = ("done" if done_on else "pending") if daily else task["status"]
     overdue = (not daily and status == "pending"
                and any(d and d < today for d in (task["scheduled_for"], task["due_date"])))
+    # Piece B (migration 055): a block placed today counts as a block too, and
+    # a placed item no slot was found for today carries the note.
+    import placement
+    placed_block, placement_note = placement.task_state(task, today)
     return {
         "id": task["id"],
         "title": _title(task, today),
@@ -92,13 +98,24 @@ def serialize(task, today, done_on=None):
         "due_date": task["due_date"],
         "start_date": task["start_date"],
         "overdue": overdue,
-        "has_block": bool(task["calendar_event_id"]),
+        "has_block": bool(task["calendar_event_id"]) or placed_block,
         "source": task["source"],
         "weekdays": weekdays_list(_weekdays(task)) if daily else None,
-        "repeat_label": task_scheduling.repeat_label(weekdays_list(_weekdays(task))) if daily else None,
+        "repeat_label": schedules.label(task) if daily else None,
         "track": track_of(task),
         "assignment": current_assignment(task, today),
         "link": _link(task, today),
+        # Piece A (migration 054). week_count, carried_from, schedule_note and
+        # paused_until are set by the list that built the dict, or by one().
+        "schedule": schedules.of(task) if daily and _get(task, "schedule") else None,
+        "category": _get(task, "category"),
+        "intensity": _get(task, "intensity"),
+        "week_count": _get(task, "week_count"),
+        "carried_from": _get(task, "carried_from"),
+        "schedule_note": _get(task, "schedule_note"),
+        "paused_until": _get(task, "paused_until"),
+        "pause_id": _get(task, "pause_id"),
+        "placement_note": placement_note,
     }
 
 
@@ -113,10 +130,22 @@ def one(task_id, today=None):
     if task is None or task["archived_at"] is not None:
         return None
     today = today or task_day(now())
-    done_on = (task["recurrence"] is not None
-               and (task["start_date"] is None or task["start_date"] <= today)
-               and scheduled_on(task, today)
-               and task_completed_on(task_id, today))
+    done_on = False
+    if task["recurrence"] is not None:
+        from contextlib import closing
+        import sqlite3
+        import database
+        with closing(sqlite3.connect(database.DB_PATH)) as conn:
+            conn.row_factory = sqlite3.Row
+            found = schedules.presence(conn, task, today, today)
+            late = schedules.late_completion_day(conn, task, today)
+            pause = pauses.paused_on(conn, task, today)
+        task = dict(task, carried_from=found.carried_from or late, week_count=found.week_count,
+                    schedule_note=found.note,
+                    paused_until=(pauses._end_day(pause) if pause else None),
+                    pause_id=pause["id"] if pause else None)
+        done_on = ((task["start_date"] is None or task["start_date"] <= today)
+                   and (task_completed_on(task_id, today) or late is not None))
     return serialize(task, today, done_on)
 
 
@@ -128,7 +157,9 @@ def _day_label(day, today):
 
 def overview(days=3):
     today = task_day(now())
+    import metrics
     import tracks
+    metrics.refresh(today)
     tracks.refresh_titles(today)
     first = date.fromisoformat(today)
     shown = []
@@ -146,7 +177,76 @@ def overview(days=3):
                      key=lambda t: (t["due_date"] is None, t["due_date"] or "", t["id"]))
     return {"today": today, "days": shown,
             "backlog": [serialize(t, today) for t in backlog],
-            "upcoming_daily": [serialize(t, today) for t in upcoming_daily_tasks(today)]}
+            "upcoming_daily": [serialize(t, today) for t in upcoming_daily_tasks(today)],
+            "paused": paused_tasks(today)}
+
+
+def paused_tasks(today):
+    """The Tasks tab's Paused section: every task under a running pause, as a
+    Task with paused_until (the day it is back, null for no end) and pause_id
+    (what POST /pauses/{id}/resume takes). A track pause lists the track's
+    tasks, a group pause every active repeating task in the group."""
+    import sqlite3
+    from contextlib import closing
+    import database
+    found = []
+    with closing(sqlite3.connect(database.DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        for pause in pauses.listing(conn, today):
+            if pause["target_kind"] == "task":
+                rows = conn.execute("SELECT * FROM tasks WHERE id = ? AND archived_at IS NULL",
+                                    (pause["target_id"],)).fetchall()
+            elif pause["target_kind"] == "track":
+                rows = conn.execute("SELECT * FROM tasks WHERE track_id = ? AND archived_at IS NULL "
+                                    "ORDER BY id", (pause["target_id"],)).fetchall()
+            else:
+                members = pauses.group_members(pause["group_name"])
+                rows = [row for row in conn.execute(
+                    "SELECT * FROM tasks WHERE recurrence IS NOT NULL AND archived_at IS NULL ORDER BY id")
+                    if schedules.category_of(conn, dict(row)) in members]
+            for row in rows:
+                task = dict(row, paused_until=pause["back_on"], pause_id=pause["id"])
+                found.append(serialize(task, today))
+    return found
+
+
+def resume_pause(pause_id):
+    """POST /pauses/{id}/resume: end the pause today. {"task": Task | None,
+    "change_id": N}. 404 for an unknown pause, 409 not_paused. A pause with a
+    resume action (Skill A's saved record, piece C) answers {"approval_id": N}
+    and is never resumed here; 503 hevy_unavailable when Hevy can't be read
+    to make that card."""
+    import hevy_resume  # noqa: F401  registers the route
+    try:
+        route = pauses.resume_route(pause_id)
+    except pauses.PauseRefused as exc:
+        raise TaskError(503, exc.said, code="hevy_unavailable" if exc.code == "hevy" else exc.code) from None
+    if route is not None:
+        return route
+    try:
+        with task_changes.origin("app"):
+            ended = pauses.resume(pause_id, by="him")
+    except pauses.PauseRefused as exc:
+        if exc.code == "unknown":
+            raise TaskError(404, "No pause with that id") from None
+        raise TaskError(409, exc.said, code="not_paused") from None
+    task = None
+    if ended["kind"] == "task":
+        task = one(ended["target_id"])
+    elif ended["kind"] == "track":
+        row = next((t for t in tasks_for_track(ended["target_id"])), None)
+        task = one(row["id"]) if row else None
+    return {"task": task, "change_id": ended["change_id"]}
+
+
+def tasks_for_track(track_id):
+    import sqlite3
+    from contextlib import closing
+    import database
+    with closing(sqlite3.connect(database.DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM tasks WHERE track_id = ? AND archived_at IS NULL ORDER BY id", (track_id,))]
 
 
 def create(title, where, due_date, start_date=None, weekdays=None):
@@ -185,6 +285,12 @@ def apply_completion(task_id, expected_day, *, complete, assignment=None, log=No
     if result == "day_changed":
         raise TaskError(409, "The day changed at 4 a.m. Nothing was changed.",
                         code="day_changed", today=today)
+    if result == "paused":
+        raise TaskError(409, f"{_title(task, today)} is paused. Nothing was changed.", code="paused",
+                        task=one(task_id, today=today))
+    if result == "metric":
+        raise TaskError(409, "This one checks itself from your Oura ring.", code="metric",
+                        task=one(task_id, today=today))
     if result == "not_started":
         start_date = task["start_date"]
         first_day = date.fromisoformat(start_date).strftime("%a %b %-d")
@@ -206,7 +312,9 @@ def apply_completion(task_id, expected_day, *, complete, assignment=None, log=No
         title = _title(task, today)
         raise TaskError(409, f"Nothing was changed. {title} changed since you checked it off; say "
                              f"'I'm on chapter N' to fix it.", code="changed_since", task=one(task_id, today=today))
-    return today, serialize(task, today, done_on=complete)
+    # one() also carries week_count and, for a weekly item done late, the
+    # missed day it was done for (carried_from).
+    return today, one(task_id, today=today) or serialize(task, today, done_on=complete)
 
 
 class BlockUnread(Exception):
@@ -298,7 +406,7 @@ def _real_date(value, name):
     return value
 
 
-_PATCH_FIELDS = frozenset({"title", "scheduled_for", "due_date", "weekdays", "repeat"})
+_PATCH_FIELDS = frozenset({"title", "scheduled_for", "due_date", "weekdays", "repeat", "schedule"})
 
 
 def validate_patch(body):
@@ -327,6 +435,13 @@ def validate_patch(body):
         _real_date(body["due_date"], "due_date")
     if "weekdays" in body and not weekdays_valid(body["weekdays"]):
         raise TaskError(422, "weekdays must be a non empty list of distinct days from 1 to 7")
+    if "schedule" in body:
+        if "weekdays" in body:
+            raise TaskError(422, "send a schedule or weekdays, not both")
+        try:
+            clean["schedule"] = schedules.validate(body["schedule"])
+        except schedules.ScheduleError as exc:
+            raise TaskError(422, str(exc)) from None
     return clean
 
 
@@ -351,8 +466,20 @@ def patch(task_id, body, block_mover=None):
     clean = validate_patch(body)
     task = _active(task_id)
     recurring = task["recurrence"] is not None
-    if ("weekdays" in clean or "repeat" in clean) and not recurring:
+    if ("weekdays" in clean or "repeat" in clean or "schedule" in clean) and not recurring:
         raise TaskError(409, "That task does not repeat", code="not_recurring")
+    if "weekdays" in clean and schedules.of(task)["kind"] in ("every_n_days", "per_week"):
+        # Those kinds have no weekdays; the days live in the schedule (A2).
+        raise TaskError(409, "That task's days come from its schedule. Send a schedule instead.",
+                        code="schedule_kind")
+    if "schedule" in clean and track_of(task) is not None:
+        import tracks
+        with task_changes.origin("app"):
+            try:
+                change_id = tracks.set_schedule(task["track_id"], clean["schedule"])
+            except tracks.TrackRefused as exc:
+                raise TaskError(409, exc.said, code="track_task") from None
+        return {"task": one(task_id), "change_id": change_id, "calendar": None}
     if ("scheduled_for" in clean or "due_date" in clean) and recurring:
         raise TaskError(409, "A repeating task has no day or due date", code="not_one_time")
     if track_of(task) is not None and ("title" in clean or "repeat" in clean):
@@ -366,6 +493,15 @@ def patch(task_id, body, block_mover=None):
                 change_id = tracks.set_weekdays(task["track_id"], clean["weekdays"])
             except tracks.TrackRefused as exc:
                 raise TaskError(409, exc.said, code="track_task") from None
+        return {"task": one(task_id), "change_id": change_id, "calendar": None}
+    if "schedule" in clean:
+        stored = schedules.dumps(clean["schedule"])
+        label = schedules.label({"schedule": stored}).lower()
+        with task_changes.origin("app"):
+            _outcome, change_id = edit_task(task_id, kind="task_repeat", now=now(),
+                                            summary=f"making {task['text']} repeat: {label}",
+                                            schedule=stored,
+                                            weekdays=schedules.legacy_weekdays(clean["schedule"]))
         return {"task": one(task_id), "change_id": change_id, "calendar": None}
     log = {}
     if "repeat" in clean:
@@ -381,6 +517,7 @@ def patch(task_id, body, block_mover=None):
         fields["due_date"] = clean["due_date"]
     if "weekdays" in clean:
         fields["weekdays"] = weekdays_text(clean["weekdays"])
+        fields["schedule"] = None      # days chosen the 052 way: a stored schedule would win
     kind, summary = _edit_words(task, fields)
     with task_changes.origin("app"):
         _outcome, change_id = edit_task(task_id, kind=kind, summary=summary, now=now(), **fields)
@@ -400,7 +537,7 @@ def _edit_words(task, fields):
     if set(fields) == {"scheduled_for"}:
         day = date.fromisoformat(fields["scheduled_for"])
         return "task_move", f"moving {title} to {day.strftime('%A')}"
-    if set(fields) == {"weekdays"}:
+    if set(fields) - {"schedule"} == {"weekdays"}:
         words = task_scheduling.repeat_words(weekdays_list(fields["weekdays"]))
         return "task_repeat", f"making {title} repeat {words}"
     return "task_edit", f"editing {title}"

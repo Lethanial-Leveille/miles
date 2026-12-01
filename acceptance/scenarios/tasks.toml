@@ -564,8 +564,10 @@ table = "task_completions"
 where = {date = "@today"}
 
 
+# Was "undo-after-a-list-add-refuses". A list add can be undone since the looser
+# wording contract (3.4, his decision of Nov 30 2026). The list itself stays.
 [[scenario]]
-id = "undo-after-a-list-add-refuses"
+id = "undo-a-list-add"
 reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes", "lists", "list_items"]
 [[scenario.turn]]
 say = "Add eggs to my grocery list"
@@ -578,7 +580,10 @@ where = {name = "grocery"}
 [[scenario.turn]]
 say = "Undo that"
 [scenario.turn.reply]
-match = ['nothing was changed', "can't undo"]
+match = ['undid', 'eggs']
+[[scenario.turn.removed]]
+table = "list_items"
+where = {text = "Eggs"}
 
 
 [[scenario]]
@@ -616,3 +621,369 @@ say = "What's on my list"
 match = ['reading']
 [scenario.turn.tools]
 read_only = true
+
+
+# ── Looser wording (docs/work/looser-wording-contract.md) ──
+# Several items in one request, references to the conversation, "cancel that",
+# the new remove verbs and a bare add right after a list add. One time tasks are
+# added in the first turn, since seeds cannot say "today". The four
+# cancel-that-then-* cases above keep their known_limit flag, because the
+# harness's own tests pin it; a3-cancel-that-then-the-second-one below is the
+# case that proves the new behavior. The run list is acceptance/looser-wording-cases.txt.
+
+[[scenario]]
+id = "a3-add-two-tasks"
+note = "Two tasks in one request: both rows, both named in the reply."
+[[scenario.turn]]
+say = "Add call Alex and water the plants"
+[scenario.turn.reply]
+match = ['call alex', 'water the plants']
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:(?i)^call alex$", archived_at = "@null"}
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:(?i)^water the plants$", archived_at = "@null"}
+
+
+[[scenario]]
+id = "a3-three-items-to-grocery"
+note = "Three items with no commas, as speech arrives."
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes", "lists", "list_items"]
+[[scenario.turn]]
+say = "Add milk eggs and bread to my grocery list"
+[scenario.turn.reply]
+match = ['milk', 'eggs', 'bread', 'grocery']
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Milk"}
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Eggs"}
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Bread"}
+[[scenario.turn.added]]
+table = "lists"
+where = {name = "grocery"}
+
+
+[[scenario]]
+id = "a3-also-add-follows-the-list"
+note = "'Also add' is one request, and it goes to the list just used."
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes", "lists", "list_items"]
+[[scenario.turn]]
+say = "Add milk to my grocery list"
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Milk"}
+[[scenario.turn.added]]
+table = "lists"
+where = {name = "grocery"}
+[[scenario.turn]]
+say = "Can you also add eggs"
+[scenario.turn.reply]
+match = ['eggs', 'grocery']
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Eggs"}
+
+
+[[scenario]]
+id = "a3-bare-add-after-a-grocery-add"
+note = "A bare add of something a grocery list holds goes to that list, and the reply says where."
+reset = ["tasks", "task_completions", "task_skips", "conversation_history", "task_changes", "lists", "list_items"]
+[[scenario.turn]]
+say = "Add milk to my grocery list"
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Milk"}
+[[scenario.turn.added]]
+table = "lists"
+where = {name = "grocery"}
+[[scenario.turn]]
+say = "Add bread"
+[scenario.turn.reply]
+match = ['bread', 'grocery']
+[[scenario.turn.added]]
+table = "list_items"
+where = {text = "Bread"}
+
+
+[[scenario]]
+id = "a3-cancel-that-undoes-the-add"
+note = "'Cancel that' right after an add takes the add back, with no question."
+[[scenario.turn]]
+say = "Add stretching every day"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Stretching", recurrence = "daily"}
+[[scenario.turn]]
+say = "Can you cancel that actually"
+[scenario.turn.reply]
+match = ['undid', 'stretching']
+[[scenario.turn.removed]]
+table = "tasks"
+where = {text = "Stretching"}
+
+
+[[scenario]]
+id = "a3-take-it-off-after-an-add"
+note = "'It' is the task just named, and 'take it off' is a remove verb. Spoken by title."
+[[scenario.turn]]
+say = "Add water the plants"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "re:(?i)^water the plants$"}
+[[scenario.turn]]
+say = "Take it off"
+[scenario.turn.reply]
+match = ['water the plants']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "re:(?i)^water the plants$"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "a3-partial-batch-says-what-ran"
+note = "The valid item runs, the other is named as not found, and nothing is claimed about it."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "Take off reading and jogging for good"
+[scenario.turn.reply]
+match = ['reading', 'jogging']
+none = ['reading and jogging\.', 'nothing was changed']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "a3-nothing-to-point-at"
+note = "No tasks and no conversation: nothing changes and nothing is claimed."
+[[scenario.turn]]
+say = "Take it off"
+[scenario.turn.reply]
+any = ['nothing was changed', 'which', 'what']
+
+
+[[scenario]]
+id = "a3-move-it-to-tomorrow"
+note = "A reference feeding the existing move. Tomorrow, not a weekday, so the day never needs a question."
+[[scenario.turn]]
+say = "Add call the bank"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Call the bank"}
+[[scenario.turn]]
+say = "Move it to tomorrow"
+[scenario.turn.reply]
+match = ['call the bank', 'tomorrow']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Call the bank"}
+set = {scheduled_for = "@notnull"}
+
+
+[[scenario]]
+id = "a3-the-second-one-after-the-list"
+note = "An ordinal counted by code against the list she just read."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Flossing", recurrence = "daily"}
+[[scenario.turn]]
+say = "What's on my list"
+[scenario.turn.reply]
+match = ['reading', 'stretching']
+[scenario.turn.tools]
+read_only = true
+[[scenario.turn]]
+say = "Mark the second one done"
+[scenario.turn.reply]
+match = ['stretching']
+[[scenario.turn.added]]
+table = "task_completions"
+where = {date = "@today"}
+
+
+[[scenario]]
+id = "a3-take-off-two-for-good"
+note = "A new remove verb and two archives in one request."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.turn]]
+say = "Take off stretching and reading for good"
+[scenario.turn.reply]
+match = ['stretching', 'reading']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Stretching"}
+set = {archived_at = "@notnull"}
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Reading"}
+set = {archived_at = "@notnull"}
+
+
+[[scenario]]
+id = "a3-pause-it-for-two-days"
+note = "A reference feeding piece A's pause."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Skill A", recurrence = "daily"}
+[[scenario.turn]]
+say = "Is Skill A on my list?"
+[scenario.turn.reply]
+match = ['skill a']
+[scenario.turn.tools]
+read_only = true
+[[scenario.turn]]
+say = "Pause it for two days"
+[scenario.turn.reply]
+match = ['paused skill a']
+[[scenario.turn.added]]
+table = "pauses"
+where = {target_kind = "task"}
+
+
+[[scenario]]
+id = "a3-cancel-that-then-the-second-one"
+note = "Nothing to point at: the question names his tasks, so 'the second one' resolves. Both are daily, so it then asks skip or stop and writes nothing."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Stretching", recurrence = "daily"}
+[[scenario.turn]]
+say = "Can you cancel that actually"
+[scenario.turn.reply]
+match = ['which task', 'reading', 'stretching']
+[[scenario.turn]]
+say = "the second one"
+[scenario.turn.reply]
+match = ['stretching', 'skip today or stop it for good']
+
+
+# The two below are written but not in the run list (see the contract's cost section).
+[[scenario]]
+id = "a3-two-readings-ask-once"
+note = "An older add and a different task named: one question, nothing written."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Reading", recurrence = "daily"}
+[[scenario.turn]]
+say = "Add stretching every day"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Stretching", recurrence = "daily"}
+[[scenario.turn]]
+say = "Did I finish reading today?"
+[scenario.turn.reply]
+match = ['reading']
+[scenario.turn.tools]
+read_only = true
+[[scenario.turn]]
+say = "Cancel that"
+[scenario.turn.reply]
+match = ['undo', 'stretching', 'reading', '\?']
+
+
+[[scenario]]
+id = "a3-leading-clause-daily-add"
+note = "The add verb is not the first word."
+[[scenario.turn]]
+say = "As a daily task add flossing"
+[[scenario.turn.added]]
+table = "tasks"
+where = {text = "Flossing", recurrence = "daily"}
+
+
+# ── Piece B: calendar placement (migration 055). The harness blocks the
+# calendar, so the run after a placement write reads nothing and writes no
+# block; the stub may catch that read, which these turns allow.
+
+[[scenario]]
+id = "b-schedule-asks-how-long-then-places"
+note = "Piece B: 'schedule X' asks the length first and writes nothing; the answer sets placed."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Run B", recurrence = "daily", category = "workout"}
+[[scenario.turn]]
+say = "Schedule Run B"
+[scenario.turn.reply]
+match = ['how long does it take']
+[[scenario.turn]]
+say = "45 minutes"
+outbox = ["calendar_blocked"]
+[scenario.turn.reply]
+match = ['run b', 'calendar']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Run B"}
+set = {placed = 1, duration_min = 45}
+
+
+[[scenario]]
+id = "b-schedule-a-reading-item-asks-for-a-window"
+note = "Piece B: an item that is not workout or cardio has no default window, so it is asked for."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Course E", recurrence = "daily", category = "reading", duration_min = 30}
+[[scenario.turn]]
+say = "Schedule Course E"
+[scenario.turn.reply]
+match = ['between what times']
+[[scenario.turn]]
+say = "6 to 8 PM"
+outbox = ["calendar_blocked"]
+[scenario.turn.reply]
+match = ['course e']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Course E"}
+set = {placed = 1, window_start = "18:00", window_end = "20:00"}
+
+
+[[scenario]]
+id = "b-unschedule"
+note = "Piece B: 'unschedule X' clears placed and keeps the length."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Run B", recurrence = "daily", category = "workout", placed = 1, duration_min = 45}
+[[scenario.turn]]
+say = "Unschedule Run B"
+outbox = ["calendar_blocked"]
+[scenario.turn.reply]
+match = ['run b', 'off your calendar']
+[[scenario.turn.changed]]
+table = "tasks"
+where = {text = "Run B"}
+set = {placed = 0, duration_min = 45}
+
+
+[[scenario]]
+id = "b-schedule-a-new-event-is-not-a-placement"
+note = "Piece B: 'schedule' with a name that is not one of his items keeps the calendar's own flow."
+[[scenario.seed]]
+table = "tasks"
+row = {text = "Run B", recurrence = "daily", category = "workout"}
+[[scenario.turn]]
+say = "Schedule a dentist visit Friday at 3"
+outbox = ["calendar_blocked"]
+[scenario.turn.reply]
+none = ['how long does it take', 'between what times']

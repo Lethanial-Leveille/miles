@@ -187,8 +187,13 @@ def _guard_not_evallo(calendar_id, event_id, event=None):
         event = _service().events().get(calendarId=calendar_id, eventId=event_id).execute()
     except HttpError as exc:
         if exc.status_code in (404, 410):
-            return
+            return None
         raise
+    _refuse_evallo(event)
+    return event
+
+
+def _refuse_evallo(event):
     private = (event.get("extendedProperties") or {}).get("private") or {}
     if any(key in private for key in EVALLO_KEYS):
         raise EvalloProtectedError(
@@ -197,16 +202,86 @@ def _guard_not_evallo(calendar_id, event_id, event=None):
             "was changed.")
 
 
+class EventChanged(EventLookupError):
+    """Google answered 412: the event changed between the check and the write,
+    so the write did not happen."""
+
+
+def _if_match(request, event):
+    """Make the write conditional on the version that was checked: Google
+    refuses it (412) when the event changed since, such as an Evallo property
+    added by its sync after the guard read it (review, Nov 30 2026)."""
+    etag = (event or {}).get("etag")
+    if etag:
+        request.headers["If-Match"] = etag
+    return request
+
+
+def _execute_write(request):
+    try:
+        return request.execute()
+    except HttpError as exc:
+        if exc.status_code == 412:
+            raise EventChanged("That event changed since it was checked, so nothing was changed.") from None
+        raise
+
+
 def _write_patch(calendar_id, event_id, body, event=None):
-    """The one place an event is patched. Guarded first."""
-    _guard_not_evallo(calendar_id, event_id, event)
-    _service().events().patch(calendarId=calendar_id, eventId=event_id, body=body).execute()
+    """The one place an event is patched. Guarded first, and conditional on
+    the version the guard read."""
+    checked = _guard_not_evallo(calendar_id, event_id, event)
+    request = _service().events().patch(calendarId=calendar_id, eventId=event_id, body=body)
+    _execute_write(_if_match(request, checked))
 
 
 def _write_delete(calendar_id, event_id, event=None):
-    """The one place an event is deleted. Guarded first."""
-    _guard_not_evallo(calendar_id, event_id, event)
-    _service().events().delete(calendarId=calendar_id, eventId=event_id).execute()
+    """The one place an event is deleted. Guarded first, and conditional on
+    the version the guard read."""
+    checked = _guard_not_evallo(calendar_id, event_id, event)
+    request = _service().events().delete(calendarId=calendar_id, eventId=event_id)
+    _execute_write(_if_match(request, checked))
+
+
+def placement_write(event_id, key, value, *, start=None, end=None, delete=False):
+    """Move (start, end) or delete one placement block, only when it is provably
+    that block. One read of the raw event from the MILES calendar checks both
+    the placement tag (key = value) and the Evallo properties, and the write is
+    conditional on that read's etag, so neither can change between the check
+    and the write (review, Nov 30 2026). Returns "done", "gone" (not there) or
+    "not_ours" (no exact tag), and raises EvalloProtectedError, EventChanged
+    (412, nothing written) or the API's own error."""
+    service = _service()
+    miles_id = _miles_calendar_id(service)
+    if miles_id is None:
+        return "gone"
+    try:
+        event = service.events().get(calendarId=miles_id, eventId=event_id).execute()
+    except HttpError as exc:
+        if exc.status_code in (404, 410):
+            return "gone"
+        raise
+    if not event or event.get("status") == "cancelled":
+        return "gone"
+    _refuse_evallo(event)
+    private = (event.get("extendedProperties") or {}).get("private") or {}
+    if private.get(key) != value:
+        return "not_ours"
+    if not event.get("etag"):
+        # Without a version the write could not be made conditional.
+        raise EventChanged("That event has no version to check, so nothing was changed.")
+    if delete:
+        request = service.events().delete(calendarId=miles_id, eventId=event_id)
+    else:
+        body = {"start": {"dateTime": _local(start).astimezone().isoformat()},
+                "end": {"dateTime": _local(end).astimezone().isoformat()}}
+        request = service.events().patch(calendarId=miles_id, eventId=event_id, body=body)
+    try:
+        _execute_write(_if_match(request, event))
+    except HttpError as exc:
+        if exc.status_code in (404, 410):
+            return "gone"
+        raise
+    return "done"
 
 
 # ── time, resolved in code ──
@@ -515,20 +590,76 @@ def _selected(service):
     return {cid: name for cid, (name, selected, _) in _calendars(service).items() if selected}
 
 
+class CalendarAmbiguous(EventLookupError):
+    """Which calendar is MILES cannot be told for certain, so nothing is
+    written anywhere (review, Nov 30 2026)."""
+
+
+def _designated_miles_id():
+    """The MILES calendar id he designated: MILES_CALENDAR_ID, else the one
+    calendar given the role "miles" in the private roles file. None when none
+    is designated. Two designated ids are refused."""
+    import config
+    chosen = os.environ.get("MILES_CALENDAR_ID") or None
+    if chosen:
+        return chosen
+    marked = [cid for cid, role in config.CALENDAR_ROLES.items() if role == "miles"]
+    if len(marked) > 1:
+        raise CalendarAmbiguous("More than one calendar is marked as MILES, so nothing was changed.")
+    return marked[0] if marked else None
+
+
 def _miles_calendar_id(service):
-    for cid, (name, _, _) in _calendars(service).items():
-        if name == _WRITE_CALENDAR:
-            return cid
-    return None
+    """The id of his MILES calendar, or None when he has none.
+
+    By its designated id when one is set: then only that id, and only while
+    he owns it. Without one, by name, but only a calendar he owns, and only
+    when exactly one is named MILES: a writable shared calendar with the same
+    name never wins, and two of his own raise CalendarAmbiguous instead of
+    picking the first, so no write goes to the wrong calendar (review, Nov 30 2026)."""
+    calendars = _calendars(service)
+    designated = _designated_miles_id()
+    if designated is not None:
+        entry = calendars.get(designated)
+        if entry is None or not entry[2]:
+            raise CalendarAmbiguous("The designated MILES calendar is not one of his own calendars, "
+                                    "so nothing was changed.")
+        return designated
+    found = [cid for cid, (name, _, owned) in calendars.items() if name == _WRITE_CALENDAR and owned]
+    if len(found) > 1:
+        raise CalendarAmbiguous("He has more than one calendar named MILES, so nothing was changed.")
+    return found[0] if found else None
+
+
+def _miles_id_for_reading(service):
+    """The MILES id for a read that only marks what is editable (the app's
+    week, which calendars count as busy). When MILES is ambiguous the read
+    still works, with nothing editable, instead of failing whole; every write
+    and every MILES only read still raises CalendarAmbiguous."""
+    try:
+        return _miles_calendar_id(service)
+    except CalendarAmbiguous as exc:
+        print(f"MILES calendar unclear: {exc}", flush=True)
+        return None
 
 
 def _write_calendar_id(service):
     """Created on first use by create. Edit and delete never create it: with no
-    MILES calendar there is nothing of Nova's to change."""
+    MILES calendar there is nothing of Nova's to change.
+
+    Never while any calendar named MILES is on his list, his own or not (a
+    calendar shared to him, or one the Pi's login does not own): a second MILES
+    would take every new block, and the first one's blocks would be lost to
+    MILES (second review, Nov 30 2026). That raises CalendarAmbiguous and
+    writes nothing."""
     existing = _miles_calendar_id(service)
     if existing:
         return existing
-    created = service.calendars().insert(body={"summary": _WRITE_CALENDAR}).execute()["id"]
+    if any(name == _WRITE_CALENDAR for name, _, _ in _calendars(service).values()):
+        raise CalendarAmbiguous("There is a calendar named MILES that isn't his own, so I didn't make "
+                                "another one. Nothing was changed. Set MILES_CALENDAR_ID to the MILES "
+                                "calendar to use.")
+    created =service.calendars().insert(body={"summary": _WRITE_CALENDAR}).execute()["id"]
     # The remembered list does not have it yet.
     _calendar_cache.clear()
     return created
@@ -596,7 +727,7 @@ def events_for_app(start, end):
     editable is true only for the MILES calendar. unreadable names calendars
     that failed, so the app can say so rather than show a quietly short week."""
     service = _service()
-    miles_id = _miles_calendar_id(service)
+    miles_id = _miles_id_for_reading(service)
     calendars = {cid: (name, owned) for cid, (name, selected, owned)
                  in _calendars(service).items() if selected}
     queries = [{"calendarId": cid, "timeMin": _utc(start), "timeMax": _utc(end),
@@ -1123,7 +1254,7 @@ def _unreadable_blocking(names):
     if not names:
         return []
     service = _service()
-    miles_id = _miles_calendar_id(service)
+    miles_id = _miles_id_for_reading(service)
     blocking = {name for cid, (name, _, _) in _calendars(service).items()
                 if calendar_roles.role_of(cid, miles_id) == calendar_roles.BLOCKING}
     return [n for n in names if n in blocking]
@@ -1244,22 +1375,100 @@ _RESTORABLE = ("summary", "description", "location", "start", "end",
                "colorId", "reminders", "transparency", "visibility")
 
 
-def add_miles_event(summary, start, end, description=None):
+def add_miles_event(summary, start, end, description=None, private=None):
     """Insert an event on the MILES calendar and return (calendar id, event id).
 
     The only write path for anything outside a voice turn, such as the nightly
     review's blocks. It is not added to the spoken undo, which groups changes
     by voice turn. The calendar id comes from _write_calendar_id and nowhere
-    else, so this cannot write to any calendar but MILES."""
+    else, so this cannot write to any calendar but MILES.
+
+    private is a dict of private extended properties (placement's tag, so a
+    create whose answer was lost can be found again). An Evallo key is
+    refused: nothing here may make an event look like Evallo's."""
     service = _service()
     body = {"summary": summary,
             "start": {"dateTime": start.astimezone().isoformat()},
             "end": {"dateTime": end.astimezone().isoformat()}}
     if description:
         body["description"] = description
+    if private:
+        if any(key in private for key in EVALLO_KEYS):
+            raise ValueError("an Evallo property is never written")
+        body["extendedProperties"] = {"private": {str(k): str(v) for k, v in private.items()}}
     calendar_id = _write_calendar_id(service)
     created = service.events().insert(calendarId=calendar_id, body=body).execute()
     return calendar_id, created.get("id")
+
+
+def miles_event_private(event_id):
+    """The private extended properties of one event on the MILES calendar, as
+    a dict, or None when it is not there (never existed, deleted, cancelled,
+    or on another calendar). Read only, and only from the MILES calendar."""
+    service = _service()
+    miles_id = _miles_calendar_id(service)
+    if miles_id is None:
+        return None
+    try:
+        event = service.events().get(calendarId=miles_id, eventId=event_id).execute()
+    except HttpError as exc:
+        if exc.status_code in (404, 410):
+            return None
+        raise
+    if not event or event.get("status") == "cancelled":
+        return None
+    return dict((event.get("extendedProperties") or {}).get("private") or {})
+
+
+def miles_events_tagged(key, value, start, end):
+    """Ids of the MILES calendar events between two times whose private
+    property `key` equals `value`, soonest first. The read back for a create
+    whose answer was lost. Read only, and only the MILES calendar."""
+    service = _service()
+    miles_id = _miles_calendar_id(service)
+    if miles_id is None:
+        return []
+    found, token = [], None
+    while True:
+        query = {"calendarId": miles_id, "timeMin": _utc(start), "timeMax": _utc(end),
+                 "singleEvents": True, "privateExtendedProperty": f"{key}={value}"}
+        page = service.events().list(**query, **({"pageToken": token} if token else {})).execute()
+        for event in page.get("items", []):
+            private = (event.get("extendedProperties") or {}).get("private") or {}
+            # Checked here too: the filter is Google's, and the answer is only
+            # trusted for what it holds.
+            if event.get("status") != "cancelled" and private.get(key) == value:
+                found.append(event)
+        token = page.get("nextPageToken")
+        if not token:
+            break
+    found.sort(key=lambda e: (e.get("start") or {}).get("dateTime", ""))
+    return [event["id"] for event in found]
+
+
+def miles_events_with_key(key, start, end):
+    """{event id: (value, start)} of every MILES calendar event between two
+    times that carries the private property `key`, whatever its value (start
+    is an aware datetime). One read for placement to find its blocks that are
+    gone and its copies that landed late. Read only, only the MILES calendar."""
+    service = _service()
+    miles_id = _miles_calendar_id(service)
+    if miles_id is None:
+        return {}
+    found, token = {}, None
+    while True:
+        query = {"calendarId": miles_id, "timeMin": _utc(start), "timeMax": _utc(end), "singleEvents": True}
+        page = service.events().list(**query, **({"pageToken": token} if token else {})).execute()
+        for event in page.get("items", []):
+            private = (event.get("extendedProperties") or {}).get("private") or {}
+            if event.get("status") == "cancelled" or key not in private:
+                continue
+            raw = (event.get("start") or {}).get("dateTime")
+            found[event["id"]] = (private[key], datetime.datetime.fromisoformat(raw) if raw else None)
+        token = page.get("nextPageToken")
+        if not token:
+            break
+    return found
 
 
 def _insert_event(summary, start, end):

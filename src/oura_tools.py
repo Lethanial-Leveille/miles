@@ -314,6 +314,33 @@ def summarize_heart_rate(samples, now):
     }
 
 
+def steps_reading(day, now=None):
+    """Steps for one task day and when the ring last synced, for the steps
+    metric track (Amendment 1). Returns {"steps": int, "as_of": naive local
+    datetime or None}, or None when Oura has no activity row for that day.
+    Oura gives no sync time on the activity row, so it is the newest heart
+    rate sample since the day began (None when there is none). Failures raise;
+    metrics.py keeps the last value."""
+    from database import TASK_ZONE, task_clock
+    now = now or task_clock()
+    first = datetime.date.fromisoformat(day)
+    rows = _get("daily_activity", start_date=day,
+                end_date=(first + datetime.timedelta(days=1)).isoformat())
+    row = next((r for r in rows if r.get("day") == day), None)
+    if row is None or not isinstance(row.get("steps"), int):
+        return None
+    start = datetime.datetime.combine(first, datetime.time(4, 0), TASK_ZONE).astimezone(datetime.timezone.utc)
+    end = now.replace(tzinfo=TASK_ZONE).astimezone(datetime.timezone.utc)
+    samples = _get("heartrate", start_datetime=start.isoformat(timespec="seconds"),
+                   end_datetime=end.isoformat(timespec="seconds"))
+    stamps = [s["timestamp"] for s in samples if s.get("timestamp")]
+    as_of = None
+    if stamps:
+        taken = datetime.datetime.fromisoformat(max(stamps).replace("Z", "+00:00"))
+        as_of = taken.astimezone(TASK_ZONE).replace(tzinfo=None) if taken.tzinfo else taken
+    return {"steps": row["steps"], "as_of": as_of}
+
+
 _NO_INPUT = {"type": "object", "properties": {}, "required": []}
 
 

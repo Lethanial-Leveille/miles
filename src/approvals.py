@@ -18,6 +18,13 @@ Rules this module enforces, in code, so no caller can forget them:
   * Every step (proposed, approved, skipped, expired, claimed, done, failed) is a
     row in approval_events with a timestamp, the exact text and the chat.
 
+Piece C (migration 056) adds two kinds the Pi makes and applies itself:
+hevy_routine_edit (a change to his Hevy routines, applied by hevy_cards.py
+after his tap) and coach_note (a text only card, OK only). They carry
+`detail`, the full before and after; their expiry is set by kind (2 hours for
+an edit he asked for, 7 days for a coach card, none for the deload return);
+and no claim the Mac makes ever hands them out (PI_ONLY).
+
 pending_action.py is the voice-turn gate and lives in memory for two minutes;
 it cannot hold a request across a restart, be tapped from a phone or be claimed
 by another machine, so it is not used here.
@@ -42,11 +49,24 @@ NY = ZoneInfo("America/New_York")
 # evallo_status: "How did Alex's session go?" (tutoring follow ups). The Mac
 # marks it in Evallo after he chooses. reschedule_offer is made by the Pi alone
 # after a confirmed Canceled and is never claimed by the Mac.
-KINDS = {"imessage", "evallo_reschedule", "evallo_status", "reschedule_offer"}
+# hevy_routine_edit (piece C, migration 056): a change to his Hevy routines,
+# applied by the Pi after his tap (hevy_cards.py). coach_note: a text only
+# card from the progression coach, dismissed with OK.
+HEVY_KIND = "hevy_routine_edit"
+NOTE_KIND = "coach_note"
+KINDS = {"imessage", "evallo_reschedule", "evallo_status", "reschedule_offer", HEVY_KIND, NOTE_KIND}
 # Kinds with buttons that choose (choose()), not a plain Approve.
 CHOICE_KINDS = {"evallo_status", "reschedule_offer"}
 # What the Mac may propose. reschedule_offer is Pi only.
 AGENT_KINDS = {"imessage", "evallo_reschedule", "evallo_status"}
+# Made and claimed by the Pi alone. The claim the Mac calls never hands these
+# out, whatever kinds it asks for.
+PI_ONLY = {"reschedule_offer", HEVY_KIND, NOTE_KIND}
+# A card that waits until he acts on it (the deload return).
+NO_EXPIRY = "9999-12-31T00:00:00+00:00"
+# The before and after a card shows is never cut off; past this it is refused
+# and split (hevy_cards.py).
+MAX_DETAIL_CHARS = 60_000
 STATUS_OPTIONS = ["Completed", "Canceled"]
 OFFER_OPTIONS = ["Yes", "No"]
 _FIRST_NAME = re.compile(r"^[^\W\d_](?:[^\W\d_]|['\u2019.-]){0,39}\Z")
@@ -153,7 +173,39 @@ def _event(conn, row, event, detail=None, now=None):
 def _public(row):
     d = dict(row)
     d["payload"] = json.loads(d["payload"]) if d.get("payload") else {}
+    if d.get("kind") == HEVY_KIND:
+        # The routine snapshots stay on the Pi; the phone shows detail.
+        d["payload"] = public_hevy_payload(d["payload"])
     return d
+
+
+def public_hevy_payload(payload):
+    """What Nova needs from a Hevy card: the why line, the routines' titles,
+    the swap's choices and the one picked."""
+    return {key: payload[key] for key in ("card", "why", "options", "choice", "notices")
+            if payload.get(key) is not None} | {
+        "routines": [r.get("title") for r in payload.get("routines", [])]}
+
+
+def raw(approval_id):
+    """The stored row with its whole payload, for the Pi's own code."""
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    d = dict(row)
+    d["payload"] = json.loads(d["payload"] or "{}")
+    return d
+
+
+def hidden(row):
+    """A card made ahead of its time (the deload return) is not shown or
+    decided until the coach offers it."""
+    payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"] or "{}")
+    return row["kind"] == HEVY_KIND and bool(payload.get("offer_at")) and not payload.get("offered")
 
 
 # The only payload fields an evallo_status request keeps (exception E1). Anything
@@ -232,7 +284,81 @@ def propose(kind, summary, text, chat_name, payload=None, dedupe_key=None, now=N
         summary = f"{payload['first_name']}'s session"
     if kind == "reschedule_offer":
         raise ValueError("A reschedule offer is made by the Pi, never proposed.")
+    if kind in (HEVY_KIND, NOTE_KIND):
+        raise ValueError("Hevy and coach cards are made by the Pi, never proposed.")
     return _insert(kind, summary, text, chat_name, payload, dedupe_key, now)
+
+
+def create_card(kind, summary, detail, payload, dedupe_key=None, ttl=TTL, now=None):
+    """A Pi made card (hevy_routine_edit or coach_note). ttl None never
+    expires. Returns (row, created) as propose does; a repeat dedupe key
+    returns the existing row whatever became of it, so a skipped suggestion is
+    never offered again for the same workout. A detail longer than
+    MAX_DETAIL_CHARS is refused, never cut."""
+    if kind not in (HEVY_KIND, NOTE_KIND):
+        raise ValueError(f"Not a Pi card kind: {kind!r}.")
+    if detail is not None and len(detail) > MAX_DETAIL_CHARS:
+        raise ValueError("The card is too long to show whole.")
+    now = _now(now)
+    expires = NO_EXPIRY if ttl is None else _iso(now + ttl)
+    return _insert(kind, summary, None, None, payload, dedupe_key, now, detail=detail, expires_at=expires)
+
+
+def revise_card(approval_id, summary, detail, payload):
+    """Rewrite a Pi card that is pending and not shown yet (the deload return,
+    refreshed when it is offered). Returns True when it changed the row.
+
+    A card the phone can show is never rewritten under its id: Approve takes
+    only the id, so a tap must apply exactly what was on screen (review, Nov 30
+    2026). A shown card is replaced instead (supersede_card)."""
+    if detail is not None and len(detail) > MAX_DETAIL_CHARS:
+        raise ValueError("The card is too long to show whole.")
+    conn = _immediate()
+    try:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ? AND status = 'pending' AND kind IN (?, ?)",
+                           (approval_id, HEVY_KIND, NOTE_KIND)).fetchone()
+        if row is None or not hidden(row):
+            conn.rollback()
+            return False
+        changed = conn.execute(
+            "UPDATE approvals SET summary = ?, detail = ?, payload = ? WHERE id = ? AND status = 'pending'",
+            (summary, detail, json.dumps(payload), approval_id)).rowcount
+        conn.commit()
+        return changed == 1
+    finally:
+        conn.close()
+
+
+def supersede_card(approval_id, summary, detail, payload, now=None):
+    """Replace a pending, shown Hevy card with a new card holding the revised
+    proposal (a second edit said in the same turn joins the first). In one
+    transaction the old card is expired and the new one made with the same
+    expiry, so an Approve sent for the old card (the version on his screen)
+    finds it expired and applies nothing. Returns the new raw row, or None when
+    the old card is not pending any more (he already decided it)."""
+    if detail is not None and len(detail) > MAX_DETAIL_CHARS:
+        raise ValueError("The card is too long to show whole.")
+    now = _now(now)
+    conn = _immediate()
+    try:
+        old = conn.execute("SELECT * FROM approvals WHERE id = ? AND status = 'pending' AND kind = ?",
+                           (approval_id, HEVY_KIND)).fetchone()
+        if old is None or hidden(old):
+            conn.rollback()
+            return None
+        cur = conn.execute(
+            "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
+            "created_at, expires_at, detail) VALUES (?, ?, NULL, NULL, ?, NULL, 'pending', ?, ?, ?)",
+            (HEVY_KIND, summary, json.dumps(payload or {}), _iso(now), old["expires_at"], detail))
+        new = conn.execute("SELECT * FROM approvals WHERE id = ?", (cur.lastrowid,)).fetchone()
+        conn.execute("UPDATE approvals SET status = 'expired' WHERE id = ?", (approval_id,))
+        _event(conn, old, EXPIRED, detail=f"replaced by card {new['id']}", now=now)
+        _event(conn, new, "proposed", detail=f"replaces card {approval_id}", now=now)
+        conn.commit()
+        new_id = new["id"]
+    finally:
+        conn.close()
+    return raw(new_id)
 
 
 def _by_key(dedupe_key):
@@ -246,7 +372,7 @@ def _by_key(dedupe_key):
         conn.close()
 
 
-def _insert(kind, summary, text, chat_name, payload, dedupe_key, now):
+def _insert(kind, summary, text, chat_name, payload, dedupe_key, now, detail=None, expires_at=None):
     conn = _conn()
     try:
         if dedupe_key:
@@ -254,11 +380,19 @@ def _insert(kind, summary, text, chat_name, payload, dedupe_key, now):
             if old:
                 return _public(old), False
         try:
-            cur = conn.execute(
-                "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
-                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-                (kind, summary, text, chat_name, json.dumps(payload or {}), dedupe_key,
-                 _iso(now), _iso(now + TTL)))
+            if detail is None:
+                # Older kinds: the 039 columns only, so this works on any schema.
+                cur = conn.execute(
+                    "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
+                    "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    (kind, summary, text, chat_name, json.dumps(payload or {}), dedupe_key,
+                     _iso(now), expires_at or _iso(now + TTL)))
+            else:
+                cur = conn.execute(
+                    "INSERT INTO approvals (kind, summary, text, chat_name, payload, dedupe_key, status, "
+                    "created_at, expires_at, detail) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    (kind, summary, text, chat_name, json.dumps(payload or {}), dedupe_key,
+                     _iso(now), expires_at or _iso(now + TTL), detail))
         except sqlite3.IntegrityError:
             # Another request inserted the same key between our read and write.
             conn.rollback()
@@ -331,7 +465,11 @@ def list_pending(now=None):
         conn.commit()
         rows = conn.execute(
             "SELECT * FROM approvals WHERE status = 'pending' ORDER BY id").fetchall()
-        return [_public(r) for r in rows]
+        shown = [r for r in rows if not hidden(r)]
+        # The deload return, once offered, comes first (contract C, Deload).
+        shown.sort(key=lambda r: 0 if r["kind"] == HEVY_KIND
+                   and json.loads(r["payload"] or "{}").get("card") == "deload_return" else 1)
+        return [_public(r) for r in shown]
     finally:
         conn.close()
 
@@ -354,12 +492,18 @@ def _pending_row(conn, approval_id, now):
     if row is None:
         conn.rollback()
         raise ApprovalError(404, "No such request.")
+    card = row["kind"] in (HEVY_KIND, NOTE_KIND)
     if row["status"] == EXPIRED:
         conn.commit()
-        raise ApprovalError(410, "That request expired, so nothing was done.")
+        raise ApprovalError(410, "Nothing was changed. That card expired." if card
+                            else "That request expired, so nothing was done.")
     if row["status"] != PENDING:
         conn.rollback()
-        raise ApprovalError(409, f"That request is already {row['status']}.")
+        raise ApprovalError(409, "Nothing was changed. That card was already used." if card
+                            else f"That request is already {row['status']}.")
+    if hidden(row):
+        conn.rollback()
+        raise ApprovalError(409, "Nothing was changed. That card isn't ready yet.")
     return row
 
 
@@ -373,7 +517,17 @@ def decide(approval_id, approve, now=None):
         if approve and row["kind"] in CHOICE_KINDS:
             conn.rollback()
             raise ApprovalError(422, "Choose a status.")
+        if approve and row["kind"] == HEVY_KIND and json.loads(row["payload"] or "{}").get("options"):
+            conn.rollback()
+            raise ApprovalError(422, "Choose one.")
         new = APPROVED if approve else SKIPPED
+        if approve and row["kind"] == NOTE_KIND:
+            # A note card's only button is OK: it is read, and nothing runs.
+            conn.execute("UPDATE approvals SET status = 'done', decided_at = ?, finished_at = ?, "
+                         "result = 'ok' WHERE id = ?", (_iso(now), _iso(now), approval_id))
+            _event(conn, row, DONE, detail="ok", now=now)
+            conn.commit()
+            return _public(conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone())
         conn.execute("UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
                      (new, _iso(now), approval_id))
         _event(conn, row, new, now=now)
@@ -393,15 +547,21 @@ def choose(approval_id, choice, now=None):
     conn = _immediate()
     try:
         row = _pending_row(conn, approval_id, now)
-        if row["kind"] not in CHOICE_KINDS:
+        payload = json.loads(row["payload"] or "{}")
+        if row["kind"] not in CHOICE_KINDS and not (row["kind"] == HEVY_KIND and payload.get("options")):
             conn.rollback()
             raise ApprovalError(422, "That request has no choices.")
-        payload = json.loads(row["payload"] or "{}")
         if choice not in payload.get("options", []):
             conn.rollback()
             raise ApprovalError(422, "That is not one of the choices.")
         payload["choice"] = choice
-        if row["kind"] == "evallo_status":
+        if row["kind"] == HEVY_KIND:
+            # The swap card: the choice picks which exercise; the Pi then
+            # applies it as any approved Hevy card (hevy_cards.run_approved).
+            conn.execute("UPDATE approvals SET status = 'approved', decided_at = ?, payload = ? "
+                         "WHERE id = ?", (_iso(now), json.dumps(payload), approval_id))
+            _event(conn, row, APPROVED, detail=f"choice={choice}", now=now)
+        elif row["kind"] == "evallo_status":
             conn.execute("UPDATE approvals SET status = 'approved', decided_at = ?, payload = ? "
                          "WHERE id = ?", (_iso(now), json.dumps(payload), approval_id))
             _event(conn, row, APPROVED, detail=f"choice={choice}", now=now)
@@ -471,8 +631,10 @@ def claim_approved(kinds=None, now=None, limit=None):
                 break
             if kinds and row["kind"] not in kinds:
                 continue
-            if row["kind"] == "reschedule_offer":
-                continue        # a Pi only task add, never handed to the Mac
+            if row["kind"] in PI_ONLY:
+                # A reschedule offer is a Pi only task add, and a Hevy card is
+                # applied by the Pi alone: never handed to the Mac.
+                continue
             won = conn.execute("UPDATE approvals SET status = 'claimed', claimed_at = ? "
                                "WHERE id = ? AND status = 'approved'",
                                (_iso(now), row["id"])).rowcount
@@ -486,7 +648,51 @@ def claim_approved(kinds=None, now=None, limit=None):
         conn.close()
 
 
-def report(approval_id, ok, result="", now=None):
+def claim_for_pi(approval_id, now=None):
+    """The Pi takes one approved Hevy card to apply it. Returns the raw row
+    (whole payload) when this call won it, else None. A claimed card is never
+    handed out again, so a card is applied at most once."""
+    now = _now(now)
+    conn = _immediate()
+    try:
+        _expire_due(conn, now)
+        row = conn.execute("SELECT * FROM approvals WHERE id = ? AND kind = ? AND status = 'approved'",
+                           (approval_id, HEVY_KIND)).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+        conn.execute("UPDATE approvals SET status = 'claimed', claimed_at = ? WHERE id = ?",
+                     (_iso(now), approval_id))
+        _event(conn, row, "claimed", detail="pi", now=now)
+        conn.commit()
+    finally:
+        conn.close()
+    return raw(approval_id)
+
+
+def approved_pi_cards(now=None):
+    """Ids of approved Hevy cards nobody has applied yet (the server stopped
+    between the tap and the apply); the coach's timer applies them."""
+    conn = _conn()
+    try:
+        _expire_due(conn, _now(now))
+        conn.commit()
+        return [r[0] for r in conn.execute(
+            "SELECT id FROM approvals WHERE kind = ? AND status = 'approved' ORDER BY id", (HEVY_KIND,))]
+    finally:
+        conn.close()
+
+
+def report(approval_id, ok, result="", now=None, claimant="agent", follow_up=None):
+    """Record how a claimed request ended. Only its claimant may: the agent
+    (the Mac) reports only the kinds it can claim, and the Pi ("pi") only the
+    Pi only kinds it applies itself, so a Mac result can never settle a Hevy
+    card the Pi is still applying (review, Nov 30 2026).
+
+    follow_up (a JSON-able dict) records, in the same transaction as the
+    result, the work that must still run after it (a deload's return card,
+    the end of Skill A's pause), so a crash after the result cannot lose it:
+    follow_ups_due() hands it out until follow_up_done() is called."""
     now = _now(now)
     conn = _immediate()
     try:
@@ -494,6 +700,9 @@ def report(approval_id, ok, result="", now=None):
         if row is None:
             conn.rollback()
             raise ApprovalError(404, "No such request.")
+        if (row["kind"] in PI_ONLY) != (claimant == "pi"):
+            conn.rollback()
+            raise ApprovalError(403, "That request was not claimed by this caller.")
         if row["status"] != CLAIMED:
             conn.rollback()
             raise ApprovalError(409, f"That request is {row['status']}, not claimed.")
@@ -501,10 +710,42 @@ def report(approval_id, ok, result="", now=None):
         conn.execute("UPDATE approvals SET status = ?, finished_at = ?, result = ? WHERE id = ?",
                      (new, _iso(now), result[:1000], approval_id))
         _event(conn, row, new, detail=result[:1000], now=now)
+        if follow_up is not None:
+            _event(conn, row, "follow_up_due", detail=json.dumps(follow_up), now=now)
         if ok and row["kind"] == "evallo_status":
             _offer_reschedule(conn, row, now)
         conn.commit()
         return new
+    finally:
+        conn.close()
+
+
+def follow_ups_due():
+    """[(raw row, follow up dict)] of every finished card whose follow up was
+    recorded and not marked done, oldest first."""
+    conn = _conn()
+    try:
+        found = conn.execute(
+            "SELECT approval_id, detail FROM approval_events e WHERE event = 'follow_up_due' AND NOT EXISTS "
+            "(SELECT 1 FROM approval_events d WHERE d.approval_id = e.approval_id AND d.event = 'follow_up_done') "
+            "ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    out = []
+    for approval_id, detail in found:
+        row = raw(approval_id)
+        if row is not None:
+            out.append((row, json.loads(detail or "{}")))
+    return out
+
+
+def follow_up_done(approval_id, now=None):
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if row is not None:
+            _event(conn, row, "follow_up_done", now=now)
+            conn.commit()
     finally:
         conn.close()
 
@@ -602,6 +843,9 @@ APPROVAL_CATEGORY = "MILES_APPROVAL"
 # Completed, Canceled and Skip buttons; Yes and No buttons. Nova registers the actions.
 STATUS_CATEGORY = "MILES_SESSION_STATUS"
 YESNO_CATEGORY = "MILES_YESNO"
+# Hevy and coach cards: no buttons on the lock screen. A routine change is approved only
+# with its whole before and after on screen, so the tap opens the card in Approvals.
+REVIEW_CATEGORY = "MILES_REVIEW"
 
 
 def _when(payload):
@@ -624,6 +868,10 @@ def push_words(row):
                 f"{_when(payload)} was canceled.", YESNO_CATEGORY)
     if row["kind"] == "imessage":
         return "Approve?", f"To {row['chat_name']}: {row['text']}", APPROVAL_CATEGORY
+    if row["kind"] == NOTE_KIND:
+        return "Coach", row["summary"], REVIEW_CATEGORY
+    if row["kind"] == HEVY_KIND:
+        return "Hevy", row["summary"], REVIEW_CATEGORY
     return "Approve?", row["summary"], APPROVAL_CATEGORY
 
 

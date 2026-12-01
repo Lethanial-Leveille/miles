@@ -46,12 +46,59 @@ TABLE_KEYS = {
     "bible_order": ("cycle", "position"),
     "track_log": ("id",),
     "book_categories": ("id",),
+    # Piece A (migration 054): a pause and the weekly layout row a move edits.
+    "pauses": ("id",),
+    "week_plan": ("id",),
+    # Looser wording 3.4: a list add and a check off can be undone.
+    "list_items": ("id",),
 }
 
 
 # Record tables that carry facts about something outside the database. Undo
 # neither checks nor writes them; the caller of undo reads them.
 EXTERNAL_RECORDS = frozenset({"calendar_block"})
+
+
+# Which done rows this context wrote (adversarial review, Nov 30 2026). A batch
+# and a turn read their own changes from here, never from "every row above a
+# database wide id", which also caught another conversation's change written
+# meanwhile. A tuple of lists, so collectors nest (a turn holds a batch, a batch
+# holds one call) and a tool on an executor thread (a copy of the context)
+# appends to the same list objects.
+WRITTEN: ContextVar = ContextVar("change_written", default=())
+
+
+@contextmanager
+def collect():
+    """Yield a list that receives the id of every change row written in this
+    context, a row that later rolled back included (callers check open_ids)."""
+    found = []
+    token = WRITTEN.set(WRITTEN.get() + (found,))
+    try:
+        yield found
+    finally:
+        WRITTEN.reset(token)
+
+
+def _note_written(change_id):
+    if change_id is None:
+        return
+    for found in WRITTEN.get():
+        found.append(change_id)
+
+
+def open_ids(ids, origins=("voice", "chat")):
+    """The ids among `ids` that are done, not undone, and of these origins, in
+    order. A row that rolled back, or was merged away, is not there."""
+    ids = sorted(set(ids))
+    if not ids:
+        return ()
+    import database
+    marks = ", ".join("?" for _ in ids)
+    with closing(sqlite3.connect(database.DB_PATH)) as conn:
+        return tuple(row[0] for row in conn.execute(
+            f"SELECT id FROM task_changes WHERE id IN ({marks}) AND status = 'done' AND undone_at IS NULL "
+            f"AND origin IN ({', '.join('?' for _ in origins)}) ORDER BY id", [*ids, *origins]))
 
 
 @contextmanager
@@ -110,6 +157,8 @@ def tool_call(write=None):
     token = _CALL.set(call)
     try:
         yield call
+        if write is not None or call.logged:
+            _after_write()
     except BaseException as exc:
         from tools import ToolNotice
         try:
@@ -122,6 +171,20 @@ def tool_call(write=None):
         raise
     finally:
         _CALL.reset(token)
+
+
+# Called after a mutating tool call returned, its transactions committed:
+# piece B's calendar placement (placement.py) appends its request here. A hook
+# never runs inside a write and its failure never fails the call.
+AFTER_WRITE = []
+
+
+def _after_write():
+    for hook in list(AFTER_WRITE):
+        try:
+            hook()
+        except Exception as exc:
+            print(f"After write hook failed: {type(exc).__name__}", flush=True)
 
 
 def _begin_tool_write(name, args):
@@ -157,6 +220,7 @@ def _swap_for_done(conn, pending):
         "INSERT INTO task_changes (at, origin, kind, summary, undoable, records, status) "
         "VALUES (?, ?, ?, ?, 0, '[]', 'done')",
         (database.task_clock().isoformat(), row[2], row[0], row[1]))
+    _note_written(cursor.lastrowid)
     return cursor.lastrowid
 
 
@@ -173,6 +237,27 @@ def record_in(conn):
     if new is None:
         raise RuntimeError("the change record for this write is missing")
     call.pending, call.recorded = None, new
+    return new
+
+
+def record_rows(conn, rows):
+    """record_in for a local write whose rows can be put back (a list add, a
+    check off): the running tool call's record becomes done in this
+    transaction, and it lists each row with its before and after image, so
+    undo can reverse it like a task change. rows is [(table, key, before)],
+    read before the write; the after image is read here, after it. Does
+    nothing outside a tool call with a pending record, as record_in."""
+    new = record_in(conn)
+    if new is None:
+        return None
+    records = []
+    for table, key, before in rows:
+        after = snapshot(conn, table, key)
+        if before != after:
+            records.append({"table": table, "key": dict(key), "before": before, "after": after})
+    if records:
+        conn.execute("UPDATE task_changes SET undoable = 1, records = ? WHERE id = ?",
+                     (json.dumps(records), new))
     return new
 
 
@@ -222,6 +307,10 @@ SELF_LOGGING = frozenset({
     # Piece B: every track, book and category tool logs its own change, and
     # recommend only stages a pick in memory, so it changes nothing.
     "track_edit", "book_edit", "category_edit", "recommend", "recommend_accept",
+    # Piece A: pausing and resuming log their own change.
+    "pause_item", "resume_item", "pause_answer",
+    # Piece B (migration 055): schedule and unschedule log their own change.
+    "schedule_item", "unschedule_item",
 })
 
 
@@ -367,6 +456,7 @@ def _insert(conn, at, kind, summary, undoable, records, mark=True):
         (at.isoformat(), ORIGIN.get(), kind, summary, int(bool(undoable)), json.dumps(records)))
     if mark:
         _mark_logged()
+    _note_written(cursor.lastrowid)
     return cursor.lastrowid
 
 
@@ -413,7 +503,7 @@ def get(change_id):
 
 def _title_of(records):
     for table, column in (("tasks", "text"), ("tracks", "title"), ("books", "title"),
-                          ("book_categories", "name")):
+                          ("book_categories", "name"), ("list_items", "text")):
         for record in records:
             if record["table"] == table:
                 image = record["after"] or record["before"]
@@ -441,6 +531,31 @@ def _reverse(conn, records):
             names = [n for n in before if n not in columns]
             conn.execute(f"UPDATE {table} SET {', '.join(f'{n} = ?' for n in names)} WHERE {where}",
                          [before[n] for n in names] + key_values)
+
+
+def _column_defaults(conn, table):
+    """{column: its default value} from the table's schema."""
+    found = {}
+    for row in conn.execute(f"PRAGMA table_info({table})").fetchall():
+        name, default = row[1], row[4]
+        # The default is SQL from our own migrations (0, '[]', NULL).
+        found[name] = None if default is None else conn.execute(f"SELECT {default}").fetchone()[0]
+    return found
+
+
+def _still_after(conn, table, current, after):
+    """True when the row still equals the change's after image. An image
+    recorded before a migration added columns (a change made on 053 and undone
+    on 056) lacks them: it still matches when every recorded column is equal
+    and every newer column holds its migration default (review, Nov 30 2026)."""
+    if current == after:
+        return True
+    if current is None or after is None or set(after) - set(current):
+        return False
+    if any(current[name] != value for name, value in after.items()):
+        return False
+    defaults = _column_defaults(conn, table)
+    return all(current[name] == defaults.get(name) for name in set(current) - set(after))
 
 
 def undo(change_id=None, *, now=None, newest_only=True):
@@ -483,7 +598,8 @@ def undo(change_id=None, *, now=None, newest_only=True):
             for record in change["records"]:
                 if record["table"] in EXTERNAL_RECORDS:
                     continue
-                if snapshot(conn, record["table"], record["key"]) != record["after"]:
+                if not _still_after(conn, record["table"], snapshot(conn, record["table"], record["key"]),
+                                    record["after"]):
                     raise UndoRefused("changed_since", f"Nothing was changed. That can't be undone because "
                                                        f"{_title_of(change['records'])} changed since.")
             try:
@@ -495,6 +611,52 @@ def undo(change_id=None, *, now=None, newest_only=True):
                                                    f"{_title_of(change['records'])} changed since.") from None
             conn.execute("UPDATE task_changes SET undone_at = ? WHERE id = ?", (now.isoformat(), change["id"]))
     return change
+
+
+def merge(ids, kind, summary):
+    """Make one change row of several that were written together (a request
+    for several items, looser wording 3.5), so one undo takes all of them back
+    or, when any row changed since, none. The rows must all be done and not
+    undone; their records are joined in the order written, the new row is
+    undoable only if every one was, and it is numbered after them. Returns
+    the new id, or None when there was nothing to merge and nothing was changed."""
+    import database
+    ids = sorted(set(ids))
+    if len(ids) < 2:
+        return None
+    marks = ", ".join("?" for _ in ids)
+    with closing(sqlite3.connect(database.DB_PATH)) as conn:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                f"SELECT id, at, origin, undoable, records FROM task_changes WHERE id IN ({marks}) "
+                f"AND status = 'done' AND undone_at IS NULL ORDER BY id", ids).fetchall()
+            if len(rows) != len(ids):
+                return None
+            # One record per row touched: its image before the first change and
+            # after the last, in the order first touched. Undo compares each
+            # row with one after image, so two records for one row (a book
+            # added, then placed) would never match.
+            records, at = [], {}
+            for row in rows:
+                for record in json.loads(row[4]):
+                    ident = (record["table"], json.dumps(record["key"], sort_keys=True))
+                    if record["table"] in EXTERNAL_RECORDS or ident not in at:
+                        if record["table"] not in EXTERNAL_RECORDS:
+                            at[ident] = len(records)
+                        records.append(dict(record))
+                    else:
+                        records[at[ident]]["after"] = record["after"]
+            records = [record for record in records
+                       if record["table"] in EXTERNAL_RECORDS or record["before"] != record["after"]]
+            conn.execute(f"DELETE FROM task_changes WHERE id IN ({marks})", ids)
+            new = conn.execute(
+                "INSERT INTO task_changes (at, origin, kind, summary, undoable, records, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'done')",
+                (rows[-1][1], rows[0][2], kind, summary, int(all(row[3] for row in rows)),
+                 json.dumps(records))).lastrowid
+    _note_written(new)
+    return new
 
 
 def mark_undone(change_id, now=None):

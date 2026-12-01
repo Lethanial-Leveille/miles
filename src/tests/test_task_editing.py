@@ -90,7 +90,9 @@ def _at(tmp_path, monkeypatch, version):
 
 def test_053_is_registered_after_51_with_a_gap_for_sec5():
     versions = [version for version, _ in database.MIGRATIONS]
-    assert versions[-2:] == [52, 53] and versions[-3] == 51
+    # 054 (pause and schedules), 055 (placement) and 056 (the Hevy coach) follow;
+    # SEC5 takes 057 when it rebases.
+    assert versions[-5:] == [52, 53, 54, 55, 56] and versions[-6] == 51
     assert versions == sorted(versions)
 
 
@@ -421,9 +423,10 @@ def test_whats_on_my_list_is_read_and_spoken_by_code(turn, db, said):
     # reads today's tasks, so code answers without a model round.
     db.add_task("Reading", "daily")
     result = _say(turn, said, [], intent=Intent("no_change"))
-    assert result.text == "Still to do today: Reading (daily)."
+    # By voice the list is the short one (piece A3 of the pause contract).
+    assert result.text == "One left today: Reading."
     assert turn.offered == [] and turn.intent_calls == []
-    assert "Still to do today: Reading (daily)." in turn.audio
+    assert "One left today: Reading." in turn.audio
     # The code read is logged like a model tool call (Nov 29 2026 run: the
     # acceptance check "tool tasks_today was called" failed on a right answer).
     import sqlite3
@@ -495,7 +498,9 @@ def test_cancel_that_read_as_undo_keeps_the_vague_cancel(turn, db, target):
     db.add_task("Call the bank", scheduled_for="2026-11-25")
     before = _changes(db)
     result = _say(turn, "Can you cancel that actually", intent=Intent("task_undo", target))
-    assert result.text == "Nothing was changed. Which task do you mean?"
+    # Still a question and still no undo. Since looser wording 3.3 the question
+    # names today's titles, so "the second one" has something to point at.
+    assert result.text.startswith("Which task? Today you have ") and "Reading" in result.text
     assert _changes(db) == before
 
 
@@ -516,12 +521,14 @@ def test_undo_after_a_later_change_refuses(db, client):
     assert _task(db, task_id)["text"] == "Call the credit union"
 
 
-def test_undo_after_a_list_add_refuses_without_reaching_past_it(turn, db):
+def test_undo_after_a_list_add_takes_the_item_back_without_reaching_past_it(turn, db):
+    # Was "... refuses ...": a list add is undoable since looser wording 3.4
+    # (his decision, Nov 30 2026). It still never reaches the change before it.
     _say(turn, "add call the bank")
     _say(turn, "add eggs to my grocery list", [block("list_add", {"item": "eggs", "list_name": "grocery"})])
     result = _say(turn, "undo that")
-    assert result.text == ("Nothing was changed. The last change was adding eggs to the grocery list, "
-                           "and I can't undo that.")
+    assert result.text == "Undid adding eggs to the grocery list."
+    assert db.unchecked_items_matching(None, "eggs") == []
     assert [t["text"] for t in db.task_candidates("2026-11-25")] == ["Call the bank"]
 
 
@@ -890,9 +897,11 @@ def test_a_lost_process_after_a_local_write_leaves_its_record_so_undo_stops_ther
         with task_changes.tool_call(("list_add", {"item": "milk", "list_name": "grocery"})):
             _list_add("milk")
             raise SystemExit      # the write committed, then the process stopped before the executor's step
-    with pytest.raises(task_changes.UndoRefused) as refused:
-        task_changes.undo()
-    assert refused.value.code == "not_undoable" and "milk" in refused.value.said
+    # The record committed with the write, so undo stops at the list add. Since
+    # looser wording 3.4 it takes that add back; it never reaches the task before it.
+    undone = task_changes.undo()
+    assert undone["kind"] == "list_add" and "milk" in undone["summary"]
+    assert db.unchecked_items_matching(None, "milk") == []
     assert db.get_task(1)["archived_at"] is None
 
 
@@ -933,9 +942,11 @@ def test_a_task_committed_between_the_record_and_the_write_stays_behind_the_writ
         _from_another_request(lambda: db.add_task("Call Jordan"))   # commits while this tool runs
         _list_add("milk")
     task_changes.log_tool_write("list_add", {"item": "milk", "list_name": "grocery"}, call)
-    with pytest.raises(task_changes.UndoRefused) as refused:
-        task_changes.undo()
-    assert refused.value.code == "not_undoable" and "milk" in refused.value.said
+    # The list add is the newest change, behind nothing the other request wrote.
+    # Since looser wording 3.4 undo takes it back, where it used to refuse.
+    undone = task_changes.undo()
+    assert undone["kind"] == "list_add" and "milk" in undone["summary"]
+    assert [t["text"] for t in db.task_candidates("2026-11-25")] == ["Sample task", "Call Jordan"]
     with task_changes.tool_call(("set_timer", {"minutes": 5})) as call:
         _from_another_request(lambda: db.add_task("Email Alex"))
     task_changes.log_tool_write("set_timer", {"minutes": 5}, call)

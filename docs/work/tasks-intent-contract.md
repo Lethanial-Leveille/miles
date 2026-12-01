@@ -54,3 +54,7 @@ Evallo, calendar writes, texting, existing tables, and production. Migration 048
 3. **no_change.** The model picks no_change for questions, reads and chat; the ordinary reply is used. A declared change that ran nothing says "Nothing was changed." with the reason. A read question never gets that line.
 4. **Uncaptured timing.** Timing words the intent did not capture (in four days, in half a dozen days, at dawn) write nothing and ask what timing he wants.
 
+## Note from the looser wording contract (Nov 30 2026)
+
+[looser-wording-contract.md](looser-wording-contract.md) amends rules 2, 3, 4 and 6 here. The intent call is also given a table of what the last turns named, and may point at a line of it. Several items of one action may be asked for at once, and code runs them. A request code resolved itself (a reference, an answer to its own question, a batch) runs its validated call with no model round. "Cancel that" with no task named is settled by a fixed order (decline a waiting question, undo the change just made, the one task named, else ask). Everything else in this file stays, the timing rules and the code written sentence included.
+

@@ -146,3 +146,13 @@ something sends no model text until its actions finish, on the blocking route,
 the streaming route and the voice path. The one change per request limit
 stays, and "skip today" counts as that one change. Whole batch preflight now
 also checks every mutating call against the validated intent, in every round.
+
+## Note from the looser wording contract (Nov 30 2026)
+
+[The looser wording contract](looser-wording-contract.md) amends dispatch rule 3,
+the limit this file calls temporary. One committed request may now hold up to six
+changes of the same action (adds, list adds and check offs, completions, skips,
+stops). Each is validated on its own before any runs, code runs them in the order
+said with no model round, and they are one change row. Different actions in one
+message stay refused. The hold on speech, the reservation of one run per request
+and the code written outcome are unchanged.

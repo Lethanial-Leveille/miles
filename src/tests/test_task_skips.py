@@ -55,7 +55,15 @@ def test_048_at_47_keeps_every_seeded_row_and_adds_only_the_table(tmp_path, monk
         # 052 adds the change log and the idempotency keys after it, 053 the tracks.
         assert after - tables == {"task_skips", "task_changes", "request_keys", "tracks", "books",
                                   "book_categories", "book_chapters", "bible_order", "track_log",
-                                  "seed_runs"}
+                                  "seed_runs",
+                                  # 054: pauses, the weekly layout and the settings.
+                                  "pauses", "pause_notices", "week_plan", "task_settings",
+                                  "metric_readings", "metric_notices",
+                                  # 055: calendar placement.
+                                  "placements", "placement_misses",
+                                  # 056: the Hevy coach and Skill A's saved record.
+                                  "lift_overrides", "hevy_saved_sets", "hevy_coach_sessions",
+                                  "hevy_coach_events"}
         for table, rows in before.items():
             # Later migrations may add columns (052 adds tasks.weekdays); every
             # column that was there keeps its value.
@@ -264,17 +272,20 @@ def test_a_retry_of_an_expired_or_failed_request_is_told_so_and_never_rerun(db, 
             "conversation_id": str(uuid4()), "request_id": str(uuid4())}
     request_id = server.ChatRequest(**body).request_id.hex
     fingerprint = server.request_fingerprint(server.ChatRequest(**body))
-    assert db.reserve_chat_request("fake-actor", request_id, fingerprint, now=NOON - timedelta(days=2)) is None
+    # The /chat route reads the real clock, so the ages here are measured from it
+    # (a fixed NOON made the rows a week old, and deleted, once the suite ran later).
+    noon = datetime.now()
+    assert db.reserve_chat_request("fake-actor", request_id, fingerprint, now=noon - timedelta(days=2)) is None
     db.finish_chat_request("fake-actor", request_id, "Morning.")
-    db.expire_chat_requests(NOON)
+    db.expire_chat_requests(noon)
     expired = client.post("/chat", json=body)
     assert expired.status_code == 409 and "expired" in expired.json()["detail"]
 
     other = {**body, "request_id": str(uuid4())}
     other_id = server.ChatRequest(**other).request_id.hex
     other_fp = server.request_fingerprint(server.ChatRequest(**other))
-    db.reserve_chat_request("fake-actor", other_id, other_fp, now=NOON - timedelta(days=2))
-    db.expire_chat_requests(NOON)
+    db.reserve_chat_request("fake-actor", other_id, other_fp, now=noon - timedelta(days=2))
+    db.expire_chat_requests(noon)
     failed = client.post("/chat", json=other)
     assert failed.status_code == 409 and "outcome is unknown" in failed.json()["detail"]
     # It must not invite a blind retry of something that may have been done.

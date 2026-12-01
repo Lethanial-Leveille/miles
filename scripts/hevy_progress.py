@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Raise the weights his last workouts earned, in his Hevy routines.
+"""Coach his last workouts: suggestions as cards in Nova, nothing written to Hevy.
 
 Run by miles-hevy.timer every 15 minutes; the work and the reasons are in
-src/hevy_progress.py. Safe to run by hand: a workout is only ever judged once.
+src/hevy_progress.py and src/hevy_coach.py. Safe to run by hand: a workout is
+only ever looked at once, and nothing reaches Hevy without his approval.
 
     python3 scripts/hevy_progress.py
 """
@@ -17,5 +18,5 @@ import hevy_progress  # noqa: E402
 from database import init_db  # noqa: E402
 
 init_db()
-for kind, routine, exercise, from_lb, to_lb in hevy_progress.run():
-    print(f"{routine}: {exercise} {kind} {from_lb:g} to {to_lb:g} pounds", flush=True)
+for line in hevy_progress.run():
+    print(line, flush=True)

@@ -79,7 +79,18 @@ EXPECTED = {
     "recommend":               (Permission.WRITE,          False),
     "recommend_accept":        (Permission.WRITE,          False),
     "tracks_read":             (Permission.READ,           True),
-    "set_session_status":      (Permission.EXTERNAL_WRITE, True),
+    # Piece A (migration 054): pause, resume, and the two reads beside them.
+    "pause_item":              (Permission.WRITE,          False),
+    "resume_item":             (Permission.WRITE,          False),
+    "pauses_read":             (Permission.READ,           True),
+    "week_read":               (Permission.READ,           True),
+    # Amendment 1: the steps goal and the steps read.
+    "steps_goal":              (Permission.WRITE,          False),
+    "steps_read":              (Permission.READ,           True),
+    # Piece B (migration 055): calendar placement.
+    "schedule_item":          (Permission.WRITE,          False),
+    "unschedule_item":         (Permission.WRITE,          False),
+    "set_session_status":     (Permission.EXTERNAL_WRITE, True),
     "send_imessage":           (Permission.EXTERNAL_WRITE, True),
 }
 
@@ -99,6 +110,8 @@ HOKAGE_ONLY = {
     "task_add", "task_complete", "archive_task", "task_skip_today", "tasks_today",
     "task_rename", "task_move", "task_repeat_edit", "task_undo",
     "track_edit", "book_edit", "category_edit", "recommend", "recommend_accept", "tracks_read",
+    "pause_item", "resume_item", "pauses_read", "week_read", "steps_goal", "steps_read",
+    "schedule_item", "unschedule_item",
     "get_health_summary",
     "set_session_status",
     "send_imessage",
