@@ -133,10 +133,7 @@ def _conn():
 def _stray_timing(intent, utterance, *values):
     """F13: a time or day he said that the intent did not capture as timing."""
     import task_intent
-    folded = task_intent.Intent(intent.action, intent.target,
-                                " ".join(p for p in (intent.timing, intent.new_value, *values) if p),
-                                intent.more, intent.new_value)
-    return task_intent._uncaptured_timing(folded, utterance)
+    return task_intent._uncaptured_timing(intent, utterance, (intent.new_value, *values))
 
 
 def _plain(utterance, *parts):

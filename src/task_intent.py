@@ -526,16 +526,19 @@ _UNCAPTURED_TIMING = re.compile(
     r"|(?:next|this)\s+(?:week|weekend|month|year))\b")
 
 
-def _uncaptured_timing(intent, utterance):
+def _uncaptured_timing(intent, utterance, also=()):
     """Timing words he said that the intent step did not capture as timing, or None.
 
     A relative day or a clock word left in the title would otherwise save the
     task for today, as if he had not said when. The quantity is matched by shape,
-    not from a list of number words, so any count before a time unit is caught."""
+    not from a list of number words, so any count before a time unit is caught.
+    `also` holds more captured phrases (clauses read in code). Each is taken out
+    on its own: joined, they never appear in what he said (Dec 1 2026)."""
     heard = _words(utterance)
-    captured = _words(intent.timing)
-    if captured:
-        heard = heard.replace(captured, " ")
+    for part in (intent.timing, *also):
+        captured = _words(part)
+        if captured:
+            heard = heard.replace(captured, " ")
     quoted = re.findall(r"[\"“]([^\"”]+)[\"”]", utterance)
     for text in quoted:
         heard = heard.replace(_words(text), " ")

@@ -186,6 +186,17 @@ def test_a_new_length_on_a_scheduled_item_is_a_change(turn, db, cal):
     assert said.text.startswith("Okay. I'll keep an hour and a half for Run B") and settings(task)["duration_min"] == 90
 
 
+def test_a_length_and_a_window_the_model_also_recorded_places_it(turn, db, cal):
+    # Dec 1 2026, live: the model's timing plus the two clauses read in code
+    # were joined into one string, which never appears in what he said, so
+    # "10 AM" looked uncaptured and the request was refused.
+    task = db.add_task("Conditioning", "daily", category="cardio")
+    done = say(turn, "Schedule conditioning for an hour between 10 AM and 9 PM",
+               Intent("place_set", "Conditioning", "an hour between 10 AM and 9 PM"))
+    assert done.text.startswith("Okay."), done.text
+    assert settings(task) == {"placed": 1, "duration_min": 60, "window_start": "10:00", "window_end": "21:00"}
+
+
 def test_a_time_the_intent_did_not_capture_writes_nothing(turn, db, cal):
     task = db.add_task("Run B", "daily", category="workout")
     said = say(turn, "schedule Run B for 45 minutes at 5pm", Intent("place_set", "Run B", "for 45 minutes"))
